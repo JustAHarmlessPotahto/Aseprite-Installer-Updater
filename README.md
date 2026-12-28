@@ -4,7 +4,7 @@ I (think I) made a two-click Windows installer / auto-updater (double-click to s
 [Download the Windows installer/updater](./Aseprite-Installer-Updater.bat).
 
 The code is free-to-use for personal use only, modification is not permitted.
-I am open to suggestions and will fix bugs (can't promise a regular schedule though)
+I am open to suggestions and will fix bugs (can't promise a regular schedule though). Windows may show a warning prompt stating that the publisher could not be verified. If you are not sure on whether to run the .bat file, please verify the code (your PC definitely comes before a two-click master-updater!). 
 
 **BETA SOFTWARE — USE AT YOUR OWN RISK**
 
