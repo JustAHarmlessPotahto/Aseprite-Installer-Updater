@@ -5,3 +5,11 @@ I (think I) made a two-click Windows installer / auto-updater (double-click to s
 
 The code is free-to-use for personal use only, modification is not permitted.
 I am open to suggestions and will fix bugs (can't promise a regular schedule though)
+
+**BETA SOFTWARE — USE AT YOUR OWN RISK**
+
+This project is currently in beta. It may contain bugs, incomplete features, or unexpected behaviour. Please report issues through the GitHub Issues page.
+
+This is an unofficial, community-developed utility. It is **not affiliated with, endorsed by, sponsored by, or associated with Aseprite or its developers**.
+
+Aseprite is a separate project. All Aseprite trademarks, source code, and other associated rights belong to their respective owners.
