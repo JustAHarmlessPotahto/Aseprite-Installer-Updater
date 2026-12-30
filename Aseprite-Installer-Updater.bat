@@ -452,25 +452,82 @@ function Get-LatestCMake {
 }
 
 function Ensure-CMake {
+    $minimumVersion = [version]'0.0'
+    $cmakeLists = Join-Path $script:SourceDir 'CMakeLists.txt'
+    if (Test-Path -LiteralPath $cmakeLists -PathType Leaf) {
+        $sourceText = Get-Content -LiteralPath $cmakeLists -Raw
+        if ($sourceText -match 'cmake_minimum_required\s*\(\s*VERSION\s+([0-9]+(?:\.[0-9]+){1,2})') {
+            $minimumVersion = [version]$Matches[1]
+        }
+    }
+    $cached = @()
+    $toolRoot = Join-Path $script:StateRoot 'tools\cmake'
+    if (Test-Path -LiteralPath $toolRoot -PathType Container) {
+        foreach ($candidate in (Get-ChildItem -LiteralPath $toolRoot -Filter 'cmake.exe' -File -Recurse -ErrorAction SilentlyContinue)) {
+            $versionOutput = & $candidate.FullName --version 2>$null
+            if ($LASTEXITCODE -eq 0 -and $versionOutput -match 'cmake version ([0-9]+(?:\.[0-9]+){1,2})') {
+                $cached += [pscustomobject]@{ Version = [version]$Matches[1]; Path = $candidate.FullName }
+            }
+        }
+    }
+    $usable = $cached | Where-Object { $_.Version -ge $minimumVersion } | Sort-Object Version -Descending | Select-Object -First 1
+    if ($usable) {
+        Write-Log "Using cached CMake $($usable.Version)." Green
+        return $usable.Path
+    }
+
     $releaseInfo = Get-LatestCMake
     $version = ([string]$releaseInfo.Release.tag_name).TrimStart('v')
+    if ([version]$version -lt $minimumVersion) {
+        Stop-WithError "The latest available CMake ($version) does not meet this source's minimum version ($minimumVersion)."
+    }
     $safeVersion = $version -replace '[^0-9A-Za-z._-]', '_'
     $destination = Join-Path $script:StateRoot "tools\cmake\$safeVersion"
     $archive = Get-VerifiedGitHubArchive $releaseInfo.Asset $destination "CMake $version"
     $exe = Get-ChildItem -LiteralPath $destination -Filter 'cmake.exe' -File -Recurse -ErrorAction SilentlyContinue | Select-Object -First 1
-    if ($exe) { return $exe.FullName }
-
-    Get-ChildItem -LiteralPath $destination -Force -ErrorAction SilentlyContinue |
-        Where-Object { $_.Name -ne (Split-Path -Leaf $archive) } |
-        Remove-Item -Recurse -Force -ErrorAction SilentlyContinue
-    Expand-Archive -LiteralPath $archive -DestinationPath $destination -Force
-    $exe = Get-ChildItem -LiteralPath $destination -Filter 'cmake.exe' -File -Recurse | Select-Object -First 1
+    $exeVersion = $null
+    if ($exe) {
+        $versionOutput = & $exe.FullName --version 2>$null
+        if ($LASTEXITCODE -eq 0 -and $versionOutput -match 'cmake version ([0-9]+(?:\.[0-9]+){1,2})') {
+            $exeVersion = [version]$Matches[1]
+        }
+    }
+    if (-not $exeVersion -or $exeVersion -lt $minimumVersion) {
+        Get-ChildItem -LiteralPath $destination -Force -ErrorAction SilentlyContinue |
+            Where-Object { $_.Name -ne (Split-Path -Leaf $archive) } |
+            Remove-Item -Recurse -Force -ErrorAction SilentlyContinue
+        Expand-Archive -LiteralPath $archive -DestinationPath $destination -Force
+        $exe = Get-ChildItem -LiteralPath $destination -Filter 'cmake.exe' -File -Recurse | Select-Object -First 1
+    }
     if (-not $exe) { Stop-WithError 'CMake archive was extracted, but cmake.exe was not found.' }
+    $versionOutput = & $exe.FullName --version 2>$null
+    if ($LASTEXITCODE -ne 0 -or $versionOutput -notmatch 'cmake version ([0-9]+(?:\.[0-9]+){1,2})' -or [version]$Matches[1] -lt $minimumVersion) {
+        Stop-WithError "The selected CMake executable does not meet the required version $minimumVersion."
+    }
     Write-Log "Using CMake $version" Green
     return $exe.FullName
 }
 
 function Ensure-Ninja {
+    $toolRoot = Join-Path $script:StateRoot 'tools\ninja'
+    if (Test-Path -LiteralPath $toolRoot -PathType Container) {
+        $cachedCandidates = Get-ChildItem -LiteralPath $toolRoot -Filter 'ninja.exe' -File -Recurse -ErrorAction SilentlyContinue |
+            Sort-Object LastWriteTime -Descending
+        $cached = $null
+        foreach ($candidate in $cachedCandidates) {
+            $versionOutput = & $candidate.FullName --version 2>$null
+            if ($LASTEXITCODE -eq 0 -and $versionOutput -match '^[0-9]+(?:\.[0-9]+)*$') {
+                $cached = $candidate
+                break
+            }
+        }
+        if ($cached) {
+            $cachedVersion = & $cached.FullName --version
+            Write-Log "Using cached Ninja $cachedVersion." Green
+            return $cached.FullName
+        }
+    }
+
     $release = Get-GitHubApi 'https://api.github.com/repos/ninja-build/ninja/releases/latest'
     $asset = $release.assets | Where-Object { $_.name -eq 'ninja-win.zip' } | Select-Object -First 1
     if (-not $asset) { Stop-WithError "The latest Ninja release ($($release.tag_name)) did not contain ninja-win.zip." }
@@ -479,10 +536,19 @@ function Ensure-Ninja {
     $destination = Join-Path $script:StateRoot "tools\ninja\$safeVersion"
     $archive = Get-VerifiedGitHubArchive $asset $destination "Ninja $version"
     $exe = Get-ChildItem -LiteralPath $destination -Filter 'ninja.exe' -File -Recurse -ErrorAction SilentlyContinue | Select-Object -First 1
-    if ($exe) { return $exe.FullName }
-
-    Expand-Archive -LiteralPath $archive -DestinationPath $destination -Force
-    $exe = Get-ChildItem -LiteralPath $destination -Filter 'ninja.exe' -File -Recurse | Select-Object -First 1
+    $versionOutput = $null
+    if ($exe) {
+        $versionOutput = & $exe.FullName --version 2>$null
+        if ($LASTEXITCODE -ne 0 -or $versionOutput -notmatch '^[0-9]+(?:\.[0-9]+)*$') { $exe = $null }
+    }
+    if (-not $exe) {
+        Expand-Archive -LiteralPath $archive -DestinationPath $destination -Force
+        $exe = Get-ChildItem -LiteralPath $destination -Filter 'ninja.exe' -File -Recurse | Select-Object -First 1
+        if ($exe) {
+            $versionOutput = & $exe.FullName --version 2>$null
+            if ($LASTEXITCODE -ne 0 -or $versionOutput -notmatch '^[0-9]+(?:\.[0-9]+)*$') { $exe = $null }
+        }
+    }
     if (-not $exe) { Stop-WithError 'Ninja archive was extracted, but ninja.exe was not found.' }
     Write-Log "Using Ninja $version" Green
     return $exe.FullName
@@ -761,6 +827,43 @@ function Get-FileManifest {
     return $manifest
 }
 
+function Test-InstalledBuildMatchesStage {
+    param([string]$StageDirectory, [string]$DestinationDirectory)
+
+    if (-not (Test-Path -LiteralPath $StageDirectory -PathType Container) -or
+        -not (Test-Path -LiteralPath (Join-Path $DestinationDirectory 'aseprite.exe') -PathType Leaf)) {
+        return $false
+    }
+
+    $manifest = Get-FileManifest $StageDirectory
+    foreach ($relative in $manifest.Keys) {
+        $target = Join-Path $DestinationDirectory $relative
+        if (-not (Test-Path -LiteralPath $target -PathType Leaf)) { return $false }
+        if ((Get-FileHash -LiteralPath $target -Algorithm SHA256).Hash.ToLowerInvariant() -ne $manifest[$relative]) {
+            return $false
+        }
+    }
+    foreach ($file in (Get-ChildItem -LiteralPath $DestinationDirectory -File -Recurse -Force)) {
+        $relative = $file.FullName.Substring($DestinationDirectory.TrimEnd('\').Length + 1)
+        if (-not $manifest.ContainsKey($relative)) { return $false }
+    }
+    return $true
+}
+
+function Offer-BackupCleanup {
+    $backupRoot = Join-Path $script:StateRoot 'backups'
+    if (-not (Test-Path -LiteralPath $backupRoot -PathType Container)) { return }
+
+    $backups = @(Get-ChildItem -LiteralPath $backupRoot -Force)
+    if ($backups.Count -eq 0) { return }
+    if (Confirm-Action 'No Aseprite or required dependency updates were found. Delete previous backup files?' $false) {
+        foreach ($backup in $backups) {
+            Remove-Item -LiteralPath $backup.FullName -Recurse -Force
+        }
+        Write-Log 'Previous backup files were deleted.' Green
+    }
+}
+
 function Stop-AsepriteBeforeInstall {
     param([string]$Destination)
 
@@ -1002,6 +1105,19 @@ function Main {
     $commit = Ensure-SourceRepository $branch
     Write-Log "Source revision: $commit" Green
 
+    $script:InstallDir = [string]$script:State.InstallDir
+    $stageDirectory = Join-Path $script:StateRoot ("staging\" + $commit.Substring(0, [Math]::Min(12, $commit.Length)))
+    if ($script:InstallDir -and (Test-InstalledBuildMatchesStage $stageDirectory $script:InstallDir)) {
+        $script:State.Branch = $branch
+        $script:State.SourceDir = $script:SourceDir
+        $script:State.LastBuiltCommit = $commit
+        Save-State
+        Write-Log 'Aseprite and its source-matched build dependencies are already up to date.' Green
+        Offer-BackupCleanup
+        return
+    }
+    Write-Log 'Aseprite needs to be built or the installed files do not match the current source.' Cyan
+
     Write-Stage '4/9' 'Check Visual Studio and Windows SDK'
     $visualStudio = Ensure-VisualStudio
     Import-VsEnvironment $visualStudio
@@ -1052,7 +1168,6 @@ function Main {
     }
 
     Write-Stage '8/9' 'Stage, verify, back up, and install'
-    $stageDirectory = Join-Path $script:StateRoot ("staging\" + $commit.Substring(0, [Math]::Min(12, $commit.Length)))
     if (Test-Path -LiteralPath $stageDirectory) { Remove-Item -LiteralPath $stageDirectory -Recurse -Force }
     New-Item -ItemType Directory -Path $stageDirectory -Force | Out-Null
     Copy-Item -Path (Join-Path $buildDirectory 'bin\*') -Destination $stageDirectory -Recurse -Force
