@@ -12,8 +12,16 @@ if not defined PAYLOAD_LINE (
 )
 more +%PAYLOAD_LINE% "%~f0" > "%TEMP_PS%"
 set "PS_CLEAN="
-for %%A in (%*) do if /I "%%~A"=="--clean" set "PS_CLEAN=-Clean"
-powershell.exe -NoLogo -NoProfile -ExecutionPolicy Bypass -File "%TEMP_PS%" -BatPath "%~f0" %PS_CLEAN%
+set "PS_CONFIG="
+set "PS_RESET_CONFIG="
+set "PS_BACKUPS="
+for %%A in (%*) do (
+  if /I "%%~A"=="--clean" set "PS_CLEAN=-Clean"
+  if /I "%%~A"=="--config" set "PS_CONFIG=-Configure"
+  if /I "%%~A"=="--reset-config" set "PS_RESET_CONFIG=-ResetConfig"
+  if /I "%%~A"=="--backups" set "PS_BACKUPS=-ManageBackups"
+)
+powershell.exe -NoLogo -NoProfile -ExecutionPolicy Bypass -File "%TEMP_PS%" -BatPath "%~f0" %PS_CLEAN% %PS_CONFIG% %PS_RESET_CONFIG% %PS_BACKUPS%
 set "RC=%ERRORLEVEL%"
 del "%TEMP_PS%" >nul 2>nul
 echo.
@@ -23,7 +31,10 @@ exit /b %RC%
 #<POWERSHELL_PAYLOAD>
 param(
     [string]$BatPath,
-    [switch]$Clean
+    [switch]$Clean,
+    [switch]$Configure,
+    [switch]$ResetConfig,
+    [switch]$ManageBackups
 )
 
 $ErrorActionPreference = 'Stop'
@@ -31,19 +42,45 @@ $ErrorActionPreference = 'Stop'
 
 $script:StateRoot = Join-Path $env:LOCALAPPDATA 'AsepriteMasterUpdater'
 $script:StateFile = Join-Path $script:StateRoot 'state.json'
+$script:ConfigFile = Join-Path $script:StateRoot 'config.json'
 $script:LogFile = Join-Path $script:StateRoot 'updater.log'
+$script:Config = @{}
 $script:GitPath = $null
 $script:SourceDir = $null
 $script:InstallDir = $null
 $script:State = @{}
 $script:ExitCode = 0
+$script:Mutex = $null
+$script:MutexHeld = $false
+$script:LastBackupDirectory = $null
+$script:DependenciesRemoved = $false
+$script:CleanedTemporaryRuns = 0
+
+function Get-NormalizedDirectoryPath {
+    param([string]$Path)
+    $fullPath = [IO.Path]::GetFullPath($Path)
+    $root = [IO.Path]::GetPathRoot($fullPath)
+    if ($fullPath.Equals($root, [StringComparison]::OrdinalIgnoreCase)) { return $root }
+    return $fullPath.TrimEnd([char[]]@('\', '/'))
+}
 
 function Write-Log {
     param([string]$Message, [ConsoleColor]$Color = [ConsoleColor]::Gray)
     $stamp = Get-Date -Format 'yyyy-MM-dd HH:mm:ss'
     $line = "[$stamp] $Message"
     Write-Host $Message -ForegroundColor $Color
-    try { Add-Content -LiteralPath $script:LogFile -Value $line -Encoding UTF8 } catch { }
+    try {
+        Add-Content -LiteralPath $script:LogFile -Value $line -Encoding UTF8
+    }
+    catch {
+        try {
+            $fallbackLog = Join-Path $script:StateRoot 'updater.log'
+            Add-Content -LiteralPath $fallbackLog -Value $line -Encoding UTF8
+        }
+        catch {
+            Write-Host "WARNING: Could not write to the updater log: $($_.Exception.Message)" -ForegroundColor Yellow
+        }
+    }
 }
 
 function Write-Stage {
@@ -124,8 +161,131 @@ function Save-State {
         Set-Content -LiteralPath $script:StateFile -Value $json -Encoding UTF8
     }
     catch {
-        Write-Log "Could not save settings: $($_.Exception.Message)" Yellow
+        Stop-WithError "Could not save state to '$($script:StateFile)': $($_.Exception.Message)"
     }
+}
+
+function Get-DefaultConfig {
+    return @{
+        Version = 1
+        InstallationDirectory = ''
+        Installations = @{ main = ''; beta = ''; stable = '' }
+        SourceDirectory = ''
+        BuildDirectory = ''
+        DependencyCacheDirectory = (Join-Path $script:StateRoot 'dependencies')
+        TemporaryDirectory = (Join-Path $script:StateRoot 'temporary')
+        BackupDirectory = (Join-Path $script:StateRoot 'backups')
+        LogDirectory = (Join-Path $script:StateRoot 'logs')
+        PreferredChannel = 'main'
+        BackupRetention = 'Keep1'
+        CleanupDependenciesAfterInstall = $false
+        DesktopShortcut = $null
+        StartMenuShortcut = $null
+    }
+}
+
+function Read-Config {
+    $config = Get-DefaultConfig
+    if (Test-Path -LiteralPath $script:ConfigFile -PathType Leaf) {
+        try {
+            $raw = Get-Content -LiteralPath $script:ConfigFile -Raw -Encoding UTF8
+            if (-not [string]::IsNullOrWhiteSpace($raw)) {
+                $parsed = ConvertTo-Hashtable ($raw | ConvertFrom-Json)
+                if ($parsed -is [hashtable]) {
+                    foreach ($key in $parsed.Keys) {
+                        if ($config.ContainsKey($key)) { $config[$key] = $parsed[$key] }
+                    }
+                }
+            }
+        }
+        catch {
+            Write-Log "Could not read configuration; defaults will be used. $($_.Exception.Message)" Yellow
+        }
+    }
+
+    if (-not $config.SourceDirectory -and $script:State.SourceDir) {
+        $config.SourceDirectory = [string]$script:State.SourceDir
+    }
+    if (-not $config.InstallationDirectory -and $script:State.InstallDir) {
+        $config.InstallationDirectory = [string]$script:State.InstallDir
+    }
+    if (-not ($config.Installations -is [System.Collections.IDictionary])) {
+        $config.Installations = @{ main = ''; beta = ''; stable = '' }
+    }
+    foreach ($channel in @('main', 'beta', 'stable')) {
+        if (-not $config.Installations.Contains($channel)) { $config.Installations[$channel] = '' }
+    }
+    if ($config.PreferredChannel -notin @('main', 'beta', 'stable')) { $config.PreferredChannel = 'main' }
+    if ($config.BackupRetention -notin @('Keep1', 'KeepAll', 'Ask')) { $config.BackupRetention = 'Keep1' }
+    return $config
+}
+
+function Save-Config {
+    try {
+        $json = $script:Config | ConvertTo-Json -Depth 12
+        Set-Content -LiteralPath $script:ConfigFile -Value $json -Encoding UTF8
+    }
+    catch {
+        Stop-WithError "Could not save configuration: $($_.Exception.Message)"
+    }
+}
+
+function Set-ConfiguredLogDirectory {
+    $path = [string]$script:Config.LogDirectory
+    if ([string]::IsNullOrWhiteSpace($path)) {
+        Stop-WithError 'The configured log directory is empty. Run with --config to set it.'
+    }
+    $script:LogFile = Join-Path ([IO.Path]::GetFullPath($path)) 'updater.log'
+}
+
+function Configure-Directories {
+    $pathFields = @(
+        @{ Key = 'SourceDirectory'; Label = 'Aseprite source repository'; Default = '' },
+        @{ Key = 'InstallationDirectory'; Label = 'Aseprite installation'; Default = '' },
+        @{ Key = 'BuildDirectory'; Label = 'Build intermediates'; Default = '' },
+        @{ Key = 'DependencyCacheDirectory'; Label = 'Dependency cache'; Default = (Join-Path $script:StateRoot 'dependencies') },
+        @{ Key = 'TemporaryDirectory'; Label = 'Temporary files'; Default = (Join-Path $script:StateRoot 'temporary') },
+        @{ Key = 'BackupDirectory'; Label = 'Installation backups'; Default = (Join-Path $script:StateRoot 'backups') },
+        @{ Key = 'LogDirectory'; Label = 'Logs'; Default = (Join-Path $script:StateRoot 'logs') }
+    )
+    foreach ($field in $pathFields) {
+        $current = [string]$script:Config[$field.Key]
+        if (-not $current) { $current = [string]$field.Default }
+        $selected = Select-Folder ("Choose the directory for " + $field.Label + '. Press Cancel to keep the current setting.') $current
+        if ($selected) { $script:Config[$field.Key] = [IO.Path]::GetFullPath($selected) }
+    }
+
+    Write-Host 'Release channel: [1] Development (main)  [2] Beta  [3] Stable'
+    switch ((Read-Host "Press Enter to keep '$($script:Config.PreferredChannel)', or choose 1, 2, or 3").Trim()) {
+        '1' { $script:Config.PreferredChannel = 'main' }
+        '2' { $script:Config.PreferredChannel = 'beta' }
+        '3' { $script:Config.PreferredChannel = 'stable' }
+        '' { }
+        default { Stop-WithError 'Invalid release channel selection.' }
+    }
+    Write-Host 'Backup retention: [1] Keep 1 (default)  [2] Keep all  [3] Ask every time'
+    switch ((Read-Host "Press Enter to keep '$($script:Config.BackupRetention)', or choose 1, 2, or 3").Trim()) {
+        '1' { $script:Config.BackupRetention = 'Keep1' }
+        '2' { $script:Config.BackupRetention = 'KeepAll' }
+        '3' { $script:Config.BackupRetention = 'Ask' }
+        '' { }
+        default { Stop-WithError 'Invalid backup retention selection.' }
+    }
+    $script:Config.CleanupDependenciesAfterInstall = Confirm-Action 'Offer to remove portable dependency downloads and extracted caches after successful installations?' ([bool]$script:Config.CleanupDependenciesAfterInstall)
+    $script:Config.DesktopShortcut = Confirm-Action 'Create or maintain a Desktop shortcut?' ([bool]$script:Config.DesktopShortcut)
+    $script:Config.StartMenuShortcut = Confirm-Action 'Create or maintain a Start Menu shortcut?' ([bool]$script:Config.StartMenuShortcut)
+    Save-Config
+    if (-not (Test-Path -LiteralPath $script:Config.LogDirectory -PathType Container)) {
+        if (-not (Confirm-Action "Create log directory '$($script:Config.LogDirectory)'?" $true)) {
+            $replacement = Select-Folder 'Select an existing log directory.' ([Environment]::GetFolderPath('MyDocuments'))
+            if (-not $replacement) { Stop-WithError 'No log directory was selected.' }
+            $script:Config.LogDirectory = [IO.Path]::GetFullPath($replacement)
+            Save-Config
+        }
+        else { New-Item -ItemType Directory -Path $script:Config.LogDirectory -Force | Out-Null }
+    }
+    Set-ConfiguredLogDirectory
+    Write-Log 'Configuration saved. Installations, backups, and dependency caches were not deleted.' Green
 }
 
 function Select-Folder {
@@ -303,14 +463,17 @@ function Select-SourceDirectory {
         if (Test-AsepriteRepo $sibling) { return $sibling }
     }
 
-    $saved = [string]$script:State.SourceDir
+    $saved = [string]$script:Config.SourceDirectory
+    if (-not $saved) { $saved = [string]$script:State.SourceDir }
     if ($saved -and (Test-Path -LiteralPath $saved -PathType Container)) {
         if (Test-AsepriteRepo $saved) { return $saved }
     }
+    if ($saved) { Write-Log "Saved source directory no longer exists or is not a Git repository: $saved" Yellow }
 
     $default = Join-Path ([Environment]::GetFolderPath('MyDocuments')) 'Aseprite-source'
     $selected = Select-Folder 'Select the Aseprite source folder, or an empty folder where it can be cloned.' $default
     if ([string]::IsNullOrWhiteSpace($selected)) { Stop-WithError 'No source folder was selected.' }
+    $script:Config.SourceDirectory = [IO.Path]::GetFullPath($selected)
     return $selected
 }
 
@@ -408,10 +571,13 @@ function Get-AssetSha256 {
 }
 
 function Get-VerifiedGitHubArchive {
-    param($Asset, [string]$CacheDirectory, [string]$Description)
+    param($Asset, [string]$CacheDirectory, [string]$Description, [string]$Component)
 
     $expected = Get-AssetSha256 $Asset $Description
+    $cacheExisted = Test-Path -LiteralPath $CacheDirectory -PathType Container
+    if ($cacheExisted) { [void](Assert-CacheDirectoryOwnership $CacheDirectory $Component) }
     New-Item -ItemType Directory -Path $CacheDirectory -Force | Out-Null
+    $cacheMarker = Join-Path $CacheDirectory '.aiu-cache.json'
     $assetUri = [Uri]$Asset.browser_download_url
     $fileName = [IO.Path]::GetFileName($assetUri.AbsolutePath)
     if ([string]::IsNullOrWhiteSpace($fileName)) { Stop-WithError "Could not determine the archive filename for $Description." }
@@ -421,12 +587,22 @@ function Get-VerifiedGitHubArchive {
     if (Test-Path -LiteralPath $archive -PathType Leaf) {
         $existingHash = (Get-FileHash -LiteralPath $archive -Algorithm SHA256).Hash.ToLowerInvariant()
         if ($existingHash -eq $expected) { $mustDownload = $false }
-        else { Remove-Item -LiteralPath $archive -Force }
+        else {
+            if ($cacheExisted -and -not (Test-Path -LiteralPath $cacheMarker -PathType Leaf)) {
+                Stop-WithError "Refusing to replace an unowned archive in the dependency cache: $archive"
+            }
+            Remove-Item -LiteralPath $archive -Force
+        }
     }
 
     if ($mustDownload) {
         $partial = "$archive.download"
-        Remove-Item -LiteralPath $partial -Force -ErrorAction SilentlyContinue
+        if (Test-Path -LiteralPath $partial -PathType Leaf) {
+            if ($cacheExisted -and -not (Test-Path -LiteralPath $cacheMarker -PathType Leaf)) {
+                Stop-WithError "Refusing to remove an unowned partial download: $partial"
+            }
+            Remove-Item -LiteralPath $partial -Force
+        }
         Write-Log "Downloading $Description..." Cyan
         Invoke-WebRequest -Uri $Asset.browser_download_url -OutFile $partial -UseBasicParsing
         $downloadHash = (Get-FileHash -LiteralPath $partial -Algorithm SHA256).Hash.ToLowerInvariant()
@@ -438,6 +614,100 @@ function Get-VerifiedGitHubArchive {
     }
 
     return $archive
+}
+
+function Write-CacheOwnershipMarker {
+    param([string]$Directory, [string]$Component, [string]$Version, [switch]$Finalize)
+    $markerPath = Join-Path $Directory '.aiu-cache.json'
+    if ((Test-Path -LiteralPath $markerPath -PathType Leaf) -and -not $Finalize) { return }
+    $files = @()
+    $hashes = @{}
+    if ($Finalize) {
+        $manifest = Get-FileManifest $Directory
+        [void]$manifest.Remove('.aiu-cache.json')
+        $files = @($manifest.Keys)
+        $hashes = $manifest
+    }
+    @{
+        ManagedBy = 'AsepriteMasterUpdater'
+        Component = $Component
+        Version = $Version
+        Complete = [bool]$Finalize
+        Files = $files
+        Hashes = $hashes
+    } |
+        ConvertTo-Json |
+        Set-Content -LiteralPath $markerPath -Encoding UTF8
+}
+
+function Assert-CacheDirectoryOwnership {
+    param([string]$Directory, [string]$Component)
+    $markerPath = Join-Path $Directory '.aiu-cache.json'
+    if (-not (Test-Path -LiteralPath $markerPath -PathType Leaf)) { return $false }
+    try {
+        $marker = Get-Content -LiteralPath $markerPath -Raw -Encoding UTF8 | ConvertFrom-Json
+    }
+    catch {
+        Stop-WithError "Could not validate cache ownership marker '$markerPath': $($_.Exception.Message)"
+    }
+    if ($marker.ManagedBy -ne 'AsepriteMasterUpdater' -or $marker.Component -ne $Component) {
+        Stop-WithError "Refusing to use a cache directory with an unrelated ownership marker: $Directory"
+    }
+    return $true
+}
+
+function Test-CacheFileOwnership {
+    param([string]$Directory, [string]$Component, [string]$FilePath)
+    $markerPath = Join-Path $Directory '.aiu-cache.json'
+    if (-not (Test-Path -LiteralPath $markerPath -PathType Leaf)) { return $false }
+    try {
+        $root = Get-NormalizedDirectoryPath $Directory
+        $fullFilePath = [IO.Path]::GetFullPath($FilePath)
+        if (-not $fullFilePath.StartsWith($root + '\', [StringComparison]::OrdinalIgnoreCase)) { return $false }
+        $currentPath = $fullFilePath
+        while (-not $currentPath.Equals($root, [StringComparison]::OrdinalIgnoreCase)) {
+            $item = Get-Item -LiteralPath $currentPath -Force
+            if (($item.Attributes -band [IO.FileAttributes]::ReparsePoint) -ne 0) { return $false }
+            $currentPath = Split-Path -Parent $currentPath
+        }
+        $marker = Get-Content -LiteralPath $markerPath -Raw -Encoding UTF8 | ConvertFrom-Json
+        if ($marker.ManagedBy -ne 'AsepriteMasterUpdater' -or
+            $marker.Component -ne $Component -or -not $marker.Complete) { return $false }
+        $relative = $fullFilePath.Substring($root.Length).TrimStart('\', '/')
+        $hashes = ConvertTo-Hashtable $marker.Hashes
+        if (-not $hashes.ContainsKey($relative)) { return $false }
+        $expected = [string]$hashes[$relative]
+        $actual = (Get-FileHash -LiteralPath $fullFilePath -Algorithm SHA256).Hash.ToLowerInvariant()
+        return ($actual -eq $expected.ToLowerInvariant())
+    }
+    catch {
+        Write-Log "Could not validate cached $Component file '$FilePath': $($_.Exception.Message)" Yellow
+        return $false
+    }
+}
+
+function Complete-CacheOwnershipMarker {
+    param([string]$Directory, [string]$Component, [string]$Version)
+    $markerPath = Join-Path $Directory '.aiu-cache.json'
+    if (Test-Path -LiteralPath $markerPath -PathType Leaf) {
+        try {
+            $marker = Get-Content -LiteralPath $markerPath -Raw -Encoding UTF8 | ConvertFrom-Json
+            if ($marker.ManagedBy -ne 'AsepriteMasterUpdater' -or $marker.Component -ne $Component) {
+                Write-Log "Refusing to replace an unrelated cache marker: $markerPath" Yellow
+                return
+            }
+            if ($marker.Complete) { return }
+        }
+        catch {
+            Write-Log "Cache ownership marker is unreadable and will not be refreshed: $markerPath" Yellow
+            return
+        }
+    }
+    else {
+        Write-Log "No ownership marker exists for this cache; it will not be claimed automatically: $Directory" Yellow
+        return
+    }
+    Write-CacheOwnershipMarker $Directory $Component $Version -Finalize
 }
 
 function Get-LatestCMake {
@@ -461,9 +731,12 @@ function Ensure-CMake {
         }
     }
     $cached = @()
-    $toolRoot = Join-Path $script:StateRoot 'tools\cmake'
+    $toolRoot = Join-Path $script:Config.DependencyCacheDirectory 'tools\cmake'
     if (Test-Path -LiteralPath $toolRoot -PathType Container) {
         foreach ($candidate in (Get-ChildItem -LiteralPath $toolRoot -Filter 'cmake.exe' -File -Recurse -ErrorAction SilentlyContinue)) {
+            $relativeCandidate = $candidate.FullName.Substring((Get-NormalizedDirectoryPath $toolRoot).Length).TrimStart('\', '/')
+            $versionDirectory = Join-Path $toolRoot ($relativeCandidate.Split([char[]]@('\', '/'))[0])
+            if (-not (Test-CacheFileOwnership $versionDirectory 'CMake' $candidate.FullName)) { continue }
             $versionOutput = & $candidate.FullName --version 2>$null
             if ($LASTEXITCODE -eq 0 -and $versionOutput -match 'cmake version ([0-9]+(?:\.[0-9]+){1,2})') {
                 $cached += [pscustomobject]@{ Version = [version]$Matches[1]; Path = $candidate.FullName }
@@ -482,8 +755,13 @@ function Ensure-CMake {
         Stop-WithError "The latest available CMake ($version) does not meet this source's minimum version ($minimumVersion)."
     }
     $safeVersion = $version -replace '[^0-9A-Za-z._-]', '_'
-    $destination = Join-Path $script:StateRoot "tools\cmake\$safeVersion"
-    $archive = Get-VerifiedGitHubArchive $releaseInfo.Asset $destination "CMake $version"
+    $destination = Join-Path $script:Config.DependencyCacheDirectory "tools\cmake\$safeVersion"
+    $destinationExisted = Test-Path -LiteralPath $destination -PathType Container
+    if (-not $destinationExisted) {
+        New-Item -ItemType Directory -Path $destination -Force | Out-Null
+        Write-CacheOwnershipMarker $destination 'CMake' $version
+    }
+    $archive = Get-VerifiedGitHubArchive $releaseInfo.Asset $destination "CMake $version" 'CMake'
     $exe = Get-ChildItem -LiteralPath $destination -Filter 'cmake.exe' -File -Recurse -ErrorAction SilentlyContinue | Select-Object -First 1
     $exeVersion = $null
     if ($exe) {
@@ -493,9 +771,12 @@ function Ensure-CMake {
         }
     }
     if (-not $exeVersion -or $exeVersion -lt $minimumVersion) {
-        Get-ChildItem -LiteralPath $destination -Force -ErrorAction SilentlyContinue |
-            Where-Object { $_.Name -ne (Split-Path -Leaf $archive) } |
-            Remove-Item -Recurse -Force -ErrorAction SilentlyContinue
+        $markerPath = Join-Path $destination '.aiu-cache.json'
+        $unownedContents = @(Get-ChildItem -LiteralPath $destination -Force -ErrorAction SilentlyContinue |
+            Where-Object { $_.FullName -ne $archive -and $_.FullName -ne $markerPath })
+        if ($unownedContents.Count -gt 0 -and -not (Test-Path -LiteralPath $markerPath -PathType Leaf)) {
+            Stop-WithError "Refusing to replace unowned files in the CMake cache directory: $destination"
+        }
         Expand-Archive -LiteralPath $archive -DestinationPath $destination -Force
         $exe = Get-ChildItem -LiteralPath $destination -Filter 'cmake.exe' -File -Recurse | Select-Object -First 1
     }
@@ -504,17 +785,21 @@ function Ensure-CMake {
     if ($LASTEXITCODE -ne 0 -or $versionOutput -notmatch 'cmake version ([0-9]+(?:\.[0-9]+){1,2})' -or [version]$Matches[1] -lt $minimumVersion) {
         Stop-WithError "The selected CMake executable does not meet the required version $minimumVersion."
     }
+    Complete-CacheOwnershipMarker $destination 'CMake' $version
     Write-Log "Using CMake $version" Green
     return $exe.FullName
 }
 
 function Ensure-Ninja {
-    $toolRoot = Join-Path $script:StateRoot 'tools\ninja'
+    $toolRoot = Join-Path $script:Config.DependencyCacheDirectory 'tools\ninja'
     if (Test-Path -LiteralPath $toolRoot -PathType Container) {
         $cachedCandidates = Get-ChildItem -LiteralPath $toolRoot -Filter 'ninja.exe' -File -Recurse -ErrorAction SilentlyContinue |
             Sort-Object LastWriteTime -Descending
         $cached = $null
         foreach ($candidate in $cachedCandidates) {
+            $relativeCandidate = $candidate.FullName.Substring((Get-NormalizedDirectoryPath $toolRoot).Length).TrimStart('\', '/')
+            $versionDirectory = Join-Path $toolRoot ($relativeCandidate.Split([char[]]@('\', '/'))[0])
+            if (-not (Test-CacheFileOwnership $versionDirectory 'Ninja' $candidate.FullName)) { continue }
             $versionOutput = & $candidate.FullName --version 2>$null
             if ($LASTEXITCODE -eq 0 -and $versionOutput -match '^[0-9]+(?:\.[0-9]+)*$') {
                 $cached = $candidate
@@ -533,8 +818,13 @@ function Ensure-Ninja {
     if (-not $asset) { Stop-WithError "The latest Ninja release ($($release.tag_name)) did not contain ninja-win.zip." }
     $version = ([string]$release.tag_name).TrimStart('v')
     $safeVersion = $version -replace '[^0-9A-Za-z._-]', '_'
-    $destination = Join-Path $script:StateRoot "tools\ninja\$safeVersion"
-    $archive = Get-VerifiedGitHubArchive $asset $destination "Ninja $version"
+    $destination = Join-Path $script:Config.DependencyCacheDirectory "tools\ninja\$safeVersion"
+    $destinationExisted = Test-Path -LiteralPath $destination -PathType Container
+    if (-not $destinationExisted) {
+        New-Item -ItemType Directory -Path $destination -Force | Out-Null
+        Write-CacheOwnershipMarker $destination 'Ninja' $version
+    }
+    $archive = Get-VerifiedGitHubArchive $asset $destination "Ninja $version" 'Ninja'
     $exe = Get-ChildItem -LiteralPath $destination -Filter 'ninja.exe' -File -Recurse -ErrorAction SilentlyContinue | Select-Object -First 1
     $versionOutput = $null
     if ($exe) {
@@ -542,6 +832,12 @@ function Ensure-Ninja {
         if ($LASTEXITCODE -ne 0 -or $versionOutput -notmatch '^[0-9]+(?:\.[0-9]+)*$') { $exe = $null }
     }
     if (-not $exe) {
+        $markerPath = Join-Path $destination '.aiu-cache.json'
+        $unownedContents = @(Get-ChildItem -LiteralPath $destination -Force -ErrorAction SilentlyContinue |
+            Where-Object { $_.FullName -ne $archive -and $_.FullName -ne $markerPath })
+        if ($unownedContents.Count -gt 0 -and -not (Test-Path -LiteralPath $markerPath -PathType Leaf)) {
+            Stop-WithError "Refusing to extract into an unowned Ninja cache directory: $destination"
+        }
         Expand-Archive -LiteralPath $archive -DestinationPath $destination -Force
         $exe = Get-ChildItem -LiteralPath $destination -Filter 'ninja.exe' -File -Recurse | Select-Object -First 1
         if ($exe) {
@@ -550,6 +846,7 @@ function Ensure-Ninja {
         }
     }
     if (-not $exe) { Stop-WithError 'Ninja archive was extracted, but ninja.exe was not found.' }
+    Complete-CacheOwnershipMarker $destination 'Ninja' $version
     Write-Log "Using Ninja $version" Green
     return $exe.FullName
 }
@@ -645,7 +942,7 @@ function Import-VsEnvironment {
     param($VisualStudio)
 
     # Use a temporary .cmd file so paths containing spaces are handled safely.
-    $cmdFile = Join-Path $env:TEMP ("Aseprite-VsEnv-{0}.cmd" -f [Guid]::NewGuid().ToString('N'))
+    $cmdFile = Join-Path $script:Config.TemporaryDirectory ("Aseprite-VsEnv-{0}.cmd" -f [Guid]::NewGuid().ToString('N'))
     $content = @(
         '@echo off',
         ('call "' + $VisualStudio.VsDevCmd + '" -arch=x64 -host_arch=x64'),
@@ -730,10 +1027,15 @@ function Ensure-Skia {
 
     $info = Get-SkiaInfo $GitBashPath
     $safeTag = $info.Tag -replace '[^0-9A-Za-z._-]', '_'
-    $destination = Join-Path $script:StateRoot "deps\skia\$safeTag"
+    $destination = Join-Path $script:Config.DependencyCacheDirectory "skia\$safeTag"
     $libraryDirectory = Join-Path $destination 'out\Release-x64'
     $library = Join-Path $libraryDirectory 'skia.lib'
-    New-Item -ItemType Directory -Path $destination -Force | Out-Null
+    $destinationExisted = Test-Path -LiteralPath $destination -PathType Container
+    if ($destinationExisted) { [void](Assert-CacheDirectoryOwnership $destination 'Skia') }
+    if (-not $destinationExisted) {
+        New-Item -ItemType Directory -Path $destination -Force | Out-Null
+        Write-CacheOwnershipMarker $destination 'Skia' $info.Tag
+    }
     $uri = [Uri]$info.Url
     $fileName = [IO.Path]::GetFileName($uri.AbsolutePath)
     $archive = Join-Path $destination $fileName
@@ -743,15 +1045,27 @@ function Ensure-Skia {
     if (Test-Path -LiteralPath $archive -PathType Leaf) {
         $archiveValid = ((Get-FileHash -LiteralPath $archive -Algorithm SHA256).Hash.ToLowerInvariant() -eq $expected)
     }
-    if ((Test-Path -LiteralPath $library -PathType Leaf) -and $archiveValid) {
+    if ((Test-Path -LiteralPath $library -PathType Leaf) -and $archiveValid -and
+        (Test-CacheFileOwnership $destination 'Skia' $library)) {
         Write-Log "Using cached, verified Skia $($info.Tag)." Green
         return [pscustomobject]@{ Root = $destination; LibraryDir = $libraryDirectory; Tag = $info.Tag }
     }
 
     if (-not $archiveValid) {
-        Remove-Item -LiteralPath $archive -Force -ErrorAction SilentlyContinue
+        $markerPath = Join-Path $destination '.aiu-cache.json'
+        if (Test-Path -LiteralPath $archive -PathType Leaf) {
+            if ($destinationExisted -and -not (Test-Path -LiteralPath $markerPath -PathType Leaf)) {
+                Stop-WithError "Refusing to replace an unowned Skia archive: $archive"
+            }
+            Remove-Item -LiteralPath $archive -Force
+        }
         $partial = "$archive.download"
-        Remove-Item -LiteralPath $partial -Force -ErrorAction SilentlyContinue
+        if (Test-Path -LiteralPath $partial -PathType Leaf) {
+            if ($destinationExisted -and -not (Test-Path -LiteralPath $markerPath -PathType Leaf)) {
+                Stop-WithError "Refusing to remove an unowned partial Skia download: $partial"
+            }
+            Remove-Item -LiteralPath $partial -Force
+        }
         Write-Log "Downloading Skia package $($info.Tag)..." Cyan
         Invoke-WebRequest -Uri $info.Url -OutFile $partial -UseBasicParsing
         $actual = (Get-FileHash -LiteralPath $partial -Algorithm SHA256).Hash.ToLowerInvariant()
@@ -766,6 +1080,34 @@ function Ensure-Skia {
     # Recreate the extracted output if the archive was missing or did not match.
     $skiaOutput = Join-Path $destination 'out'
     if (Test-Path -LiteralPath $skiaOutput -PathType Container) {
+        if ($destinationExisted -and -not (Test-Path -LiteralPath (Join-Path $destination '.aiu-cache.json') -PathType Leaf)) {
+            Stop-WithError "Refusing to replace unowned extracted Skia files: $skiaOutput"
+        }
+        $skiaMarkerPath = Join-Path $destination '.aiu-cache.json'
+        try {
+            $skiaMarker = Get-Content -LiteralPath $skiaMarkerPath -Raw -Encoding UTF8 | ConvertFrom-Json
+            if ($skiaMarker.ManagedBy -ne 'AsepriteMasterUpdater' -or
+                $skiaMarker.Component -ne 'Skia' -or -not $skiaMarker.Complete) {
+                Stop-WithError "Refusing to replace Skia output with an incomplete ownership marker: $skiaOutput"
+            }
+            $ownedHashes = ConvertTo-Hashtable $skiaMarker.Hashes
+            foreach ($skiaFile in (Get-FilesWithoutReparsePoints $skiaOutput)) {
+                $skiaRelative = $skiaFile.FullName.Substring((Get-NormalizedDirectoryPath $skiaOutput).Length).TrimStart('\', '/')
+                $manifestRelative = 'out\' + $skiaRelative
+                if (-not $ownedHashes.ContainsKey($manifestRelative)) {
+                    Stop-WithError "Refusing to delete unclassified Skia cache file: $($skiaFile.FullName)"
+                }
+                $actualHash = (Get-FileHash -LiteralPath $skiaFile.FullName -Algorithm SHA256).Hash.ToLowerInvariant()
+                if ($actualHash -ne [string]$ownedHashes[$manifestRelative]) {
+                    Stop-WithError "Refusing to delete modified Skia cache file: $($skiaFile.FullName)"
+                }
+            }
+        }
+        catch {
+            if ($_.Exception.Message -like 'Refusing to delete*' -or
+                $_.Exception.Message -like 'Refusing to replace*') { throw }
+            Stop-WithError "Could not validate extracted Skia ownership before cleanup: $($_.Exception.Message)"
+        }
         Remove-Item -LiteralPath $skiaOutput -Recurse -Force
     }
     Write-Log 'Extracting verified Skia archive...' Cyan
@@ -773,15 +1115,110 @@ function Ensure-Skia {
     if (-not (Test-Path -LiteralPath $library -PathType Leaf)) {
         Stop-WithError "Skia archive was verified and extracted, but the expected library was not found: $library"
     }
+    Complete-CacheOwnershipMarker $destination 'Skia' $info.Tag
     return [pscustomobject]@{ Root = $destination; LibraryDir = $libraryDirectory; Tag = $info.Tag }
 }
 
 function Get-BuildCacheDirectory {
+    if (-not [string]::IsNullOrWhiteSpace([string]$script:Config.BuildDirectory)) {
+        return [IO.Path]::GetFullPath([string]$script:Config.BuildDirectory)
+    }
     return (Join-Path $script:SourceDir '.build\AsepriteMasterUpdater')
 }
 
+function Initialize-BuildDirectory {
+    param([string]$BuildDirectory, [switch]$Clean)
+
+    $path = Get-NormalizedDirectoryPath $BuildDirectory
+    $marker = Join-Path $path '.aiu-build-owner.json'
+    $protectedPaths = @(
+        [IO.Path]::GetPathRoot($path),
+        $env:USERPROFILE,
+        [Environment]::GetFolderPath('Desktop'),
+        [Environment]::GetFolderPath('MyDocuments'),
+        [string]$script:StateRoot,
+        [string]$script:InstallDir,
+        [string]$script:Config.DependencyCacheDirectory,
+        [string]$script:Config.BackupDirectory,
+        [string]$script:Config.TemporaryDirectory,
+        [string]$script:Config.LogDirectory
+    ) | Where-Object { -not [string]::IsNullOrWhiteSpace($_) }
+    foreach ($protectedPath in $protectedPaths) {
+        $protected = Get-NormalizedDirectoryPath $protectedPath
+        $isSpecialRoot = $protected.Equals(
+            (Get-NormalizedDirectoryPath ([IO.Path]::GetPathRoot($protected))),
+            [StringComparison]::OrdinalIgnoreCase
+        )
+        foreach ($specialPath in @(
+            $env:USERPROFILE,
+            [Environment]::GetFolderPath('Desktop'),
+            [Environment]::GetFolderPath('MyDocuments')
+        ) | Where-Object { -not [string]::IsNullOrWhiteSpace($_) }) {
+            if ($protected.Equals((Get-NormalizedDirectoryPath $specialPath), [StringComparison]::OrdinalIgnoreCase)) {
+                $isSpecialRoot = $true
+            }
+        }
+        $overlaps = if ($isSpecialRoot) {
+            $path.Equals($protected, [StringComparison]::OrdinalIgnoreCase) -or
+            $protected.StartsWith($path + '\', [StringComparison]::OrdinalIgnoreCase)
+        }
+        else {
+            $path.Equals($protected, [StringComparison]::OrdinalIgnoreCase) -or
+            $path.StartsWith($protected + '\', [StringComparison]::OrdinalIgnoreCase) -or
+            $protected.StartsWith($path + '\', [StringComparison]::OrdinalIgnoreCase)
+        }
+        if ($overlaps) {
+            Stop-WithError "The build directory overlaps a protected user or updater directory: $path"
+        }
+    }
+    if (-not [string]::IsNullOrWhiteSpace([string]$script:SourceDir)) {
+        $sourcePath = Get-NormalizedDirectoryPath $script:SourceDir
+        if ($path.Equals($sourcePath, [StringComparison]::OrdinalIgnoreCase) -or
+            $sourcePath.StartsWith($path + '\', [StringComparison]::OrdinalIgnoreCase)) {
+            Stop-WithError "The build directory must be dedicated and cannot be the source directory or its parent: $path"
+        }
+    }
+
+    if (Test-Path -LiteralPath $path -PathType Container) {
+        $buildItem = Get-Item -LiteralPath $path -Force
+        if (($buildItem.Attributes -band [IO.FileAttributes]::ReparsePoint) -ne 0) {
+            Stop-WithError "Refusing to clean or reuse a build directory through a junction or symbolic link: $path"
+        }
+        $hasMarker = Test-Path -LiteralPath $marker -PathType Leaf
+        if ($hasMarker) {
+            try {
+                $owner = Get-Content -LiteralPath $marker -Raw -Encoding UTF8 | ConvertFrom-Json
+                $hasMarker = ([string]$owner.BuildDirectory).Equals($path, [StringComparison]::OrdinalIgnoreCase)
+            }
+            catch { $hasMarker = $false }
+        }
+        $hasContents = @(Get-ChildItem -LiteralPath $path -Force | Select-Object -First 1).Count -gt 0
+        if ($hasContents -and -not $hasMarker) {
+            Stop-WithError "The selected build directory contains files not marked as AIU-managed. Choose an empty dedicated folder or configure another build directory: $path"
+        }
+        if ($Clean) {
+            if (-not $hasMarker -and $hasContents) {
+                Stop-WithError "--clean refused because AIU cannot verify ownership of this build directory: $path"
+            }
+            Write-Log "--clean requested: removing only the dedicated updater build directory: $path" Yellow
+            Remove-Item -LiteralPath $path -Recurse -Force
+        }
+    }
+
+    New-Item -ItemType Directory -Path $path -Force | Out-Null
+    @{ BuildDirectory = $path; ManagedBy = 'AsepriteMasterUpdater' } |
+        ConvertTo-Json |
+        Set-Content -LiteralPath $marker -Encoding UTF8
+}
+
 function Validate-BuildCache {
-    param([string]$BuildDirectory)
+    param(
+        [string]$BuildDirectory,
+        [string]$CMakePath,
+        [string]$NinjaPath,
+        [string]$SkiaDirectory,
+        [string]$SkiaLibraryDirectory
+    )
     $cacheFile = Join-Path $BuildDirectory 'CMakeCache.txt'
     if (-not (Test-Path -LiteralPath $cacheFile -PathType Leaf)) { return }
 
@@ -803,9 +1240,37 @@ function Validate-BuildCache {
         $actualCompiler = $currentCompiler.Replace('/', '\').ToLowerInvariant()
         if ($cachedCompiler -ne $actualCompiler) { $mustReset = $true }
     }
+    $makeProgramLine = $cacheLines | Where-Object { $_ -match '^CMAKE_MAKE_PROGRAM:FILEPATH=' } | Select-Object -First 1
+    if (-not $makeProgramLine -or
+        -not $makeProgramLine.Substring($makeProgramLine.IndexOf('=') + 1).Replace('/', '\').Equals(
+            $NinjaPath.Replace('/', '\'), [StringComparison]::OrdinalIgnoreCase
+        )) { $mustReset = $true }
+    $cmakeCommandLine = $cacheLines | Where-Object { $_ -match '^CMAKE_COMMAND:INTERNAL=' } | Select-Object -First 1
+    if (-not $cmakeCommandLine -or
+        -not $cmakeCommandLine.Substring($cmakeCommandLine.IndexOf('=') + 1).Replace('/', '\').Equals(
+            $CMakePath.Replace('/', '\'), [StringComparison]::OrdinalIgnoreCase
+        )) { $mustReset = $true }
+    $buildTypeLine = $cacheLines | Where-Object { $_ -match '^CMAKE_BUILD_TYPE:STRING=' } | Select-Object -First 1
+    if (-not $buildTypeLine -or $buildTypeLine -ne 'CMAKE_BUILD_TYPE:STRING=RelWithDebInfo') { $mustReset = $true }
+    $backendLine = $cacheLines | Where-Object { $_ -match '^LAF_BACKEND:STRING=' } | Select-Object -First 1
+    if (-not $backendLine -or $backendLine -ne 'LAF_BACKEND:STRING=skia') { $mustReset = $true }
+    foreach ($cacheSetting in @(
+        @{ Name = 'SKIA_DIR'; Value = $SkiaDirectory },
+        @{ Name = 'SKIA_LIBRARY_DIR'; Value = $SkiaLibraryDirectory }
+    )) {
+        $line = $cacheLines | Where-Object { $_ -match ('^' + [Regex]::Escape($cacheSetting.Name) + ':[^=]+=') } | Select-Object -First 1
+        if (-not $line -or
+            -not $line.Substring($line.IndexOf('=') + 1).Replace('/', '\').TrimEnd('\').Equals(
+                $cacheSetting.Value.Replace('/', '\').TrimEnd('\'), [StringComparison]::OrdinalIgnoreCase
+            )) { $mustReset = $true }
+    }
     if ($mustReset) {
         Write-Log 'The existing CMake cache uses a different source path, generator, or compiler. Recreating only this updater build folder.' Yellow
         Remove-Item -LiteralPath $BuildDirectory -Recurse -Force
+        New-Item -ItemType Directory -Path $BuildDirectory -Force | Out-Null
+        @{ BuildDirectory = (Get-NormalizedDirectoryPath $BuildDirectory); ManagedBy = 'AsepriteMasterUpdater' } |
+            ConvertTo-Json |
+            Set-Content -LiteralPath (Join-Path $BuildDirectory '.aiu-build-owner.json') -Encoding UTF8
     }
 }
 
@@ -820,22 +1285,223 @@ function Invoke-NativeTool {
 function Get-FileManifest {
     param([string]$Root)
     $manifest = @{}
-    foreach ($file in (Get-ChildItem -LiteralPath $Root -File -Recurse -Force)) {
-        $relative = $file.FullName.Substring($Root.TrimEnd('\').Length + 1)
+    $normalizedRoot = Get-NormalizedDirectoryPath $Root
+    foreach ($file in (Get-FilesWithoutReparsePoints $normalizedRoot)) {
+        $relative = $file.FullName.Substring($normalizedRoot.TrimEnd('\').Length + 1)
         $manifest[$relative] = (Get-FileHash -LiteralPath $file.FullName -Algorithm SHA256).Hash.ToLowerInvariant()
     }
     return $manifest
 }
 
+function Get-FilesWithoutReparsePoints {
+    param([string]$Root)
+    $rootItem = Get-Item -LiteralPath $Root -Force
+    if (($rootItem.Attributes -band [IO.FileAttributes]::ReparsePoint) -ne 0) {
+        Stop-WithError "Refusing to inspect a directory through a junction or symbolic link: $Root"
+    }
+    $directories = New-Object 'System.Collections.Generic.Stack[string]'
+    $directories.Push($Root)
+    while ($directories.Count -gt 0) {
+        $current = $directories.Pop()
+        foreach ($item in (Get-ChildItem -LiteralPath $current -Force)) {
+            if (($item.Attributes -band [IO.FileAttributes]::ReparsePoint) -ne 0) {
+                Stop-WithError "Refusing to inspect a directory containing a junction or symbolic link: $($item.FullName)"
+            }
+            if ($item.PSIsContainer) {
+                $directories.Push($item.FullName)
+            }
+            else {
+                $item
+            }
+        }
+    }
+}
+
+function Get-InstallManifestPath {
+    param([string]$InstallDirectory)
+    $normalized = (Get-NormalizedDirectoryPath $InstallDirectory).ToLowerInvariant()
+    $sha = [Security.Cryptography.SHA256]::Create()
+    try {
+        $hash = [BitConverter]::ToString($sha.ComputeHash([Text.Encoding]::UTF8.GetBytes($normalized))).Replace('-', '').ToLowerInvariant()
+    }
+    finally { $sha.Dispose() }
+    return (Join-Path (Join-Path $script:StateRoot 'install-manifests') "$hash.json")
+}
+
+function Read-InstallManifest {
+    param([string]$InstallDirectory)
+    $manifestPath = Get-InstallManifestPath $InstallDirectory
+    if (-not (Test-Path -LiteralPath $manifestPath -PathType Leaf)) { return @() }
+    try {
+        $manifest = Get-Content -LiteralPath $manifestPath -Raw -Encoding UTF8 | ConvertFrom-Json
+        $files = @($manifest.Files)
+        foreach ($relative in $files) {
+            if ([string]::IsNullOrWhiteSpace([string]$relative) -or [IO.Path]::IsPathRooted([string]$relative) -or
+                ([string]$relative).Split([char[]]@('\', '/')) -contains '..') {
+                Stop-WithError "The managed-file manifest contains an unsafe path: $relative"
+            }
+        }
+        return $files
+    }
+    catch {
+        Stop-WithError "Could not safely read the AIU installation manifest '$manifestPath': $($_.Exception.Message)"
+    }
+}
+
+function Save-InstallManifest {
+    param([string]$InstallDirectory, [string[]]$Files)
+    $manifestPath = Get-InstallManifestPath $InstallDirectory
+    $manifestDirectory = Split-Path -Parent $manifestPath
+    New-Item -ItemType Directory -Path $manifestDirectory -Force | Out-Null
+    $temporaryManifest = "$manifestPath.$([Guid]::NewGuid().ToString('N')).tmp"
+    $document = @{ Version = 1; InstallationDirectory = [IO.Path]::GetFullPath($InstallDirectory); Files = @($Files | Sort-Object -Unique) }
+    try {
+        $document | ConvertTo-Json -Depth 4 | Set-Content -LiteralPath $temporaryManifest -Encoding UTF8
+        Move-Item -LiteralPath $temporaryManifest -Destination $manifestPath -Force
+    }
+    finally {
+        Remove-Item -LiteralPath $temporaryManifest -Force -ErrorAction SilentlyContinue
+    }
+}
+
+function Get-DirectorySize {
+    param([string]$Path)
+    if (-not (Test-Path -LiteralPath $Path -PathType Container)) { return [long]0 }
+    $size = [long]0
+    foreach ($file in (Get-ChildItem -LiteralPath $Path -File -Recurse -Force -ErrorAction SilentlyContinue)) {
+        $size += $file.Length
+    }
+    return $size
+}
+
+function Invoke-DiskSpacePreflight {
+    param([string]$BuildDirectory, [string]$InstallDirectory)
+
+    $installBytes = Get-DirectorySize $InstallDirectory
+    $requirements = @(
+        @{ Path = $BuildDirectory; Bytes = 18GB; Purpose = 'build intermediates' },
+        @{ Path = $script:Config.DependencyCacheDirectory; Bytes = 3GB; Purpose = 'dependency downloads and extraction' },
+        @{ Path = $script:Config.TemporaryDirectory; Bytes = [Math]::Max(2GB, $installBytes); Purpose = 'staging files' },
+        @{ Path = $script:Config.BackupDirectory; Bytes = $installBytes; Purpose = 'installation backup' },
+        @{ Path = $InstallDirectory; Bytes = [Math]::Max(2GB, $installBytes); Purpose = 'installed files' }
+    )
+    $byDrive = @{}
+    foreach ($requirement in $requirements) {
+        $root = [IO.Path]::GetPathRoot([IO.Path]::GetFullPath([string]$requirement.Path))
+        if (-not $byDrive.ContainsKey($root)) { $byDrive[$root] = [long]0 }
+        $byDrive[$root] += [long]$requirement.Bytes
+    }
+
+    $lowSpace = @()
+    foreach ($root in $byDrive.Keys) {
+        try {
+            $drive = New-Object -TypeName System.IO.DriveInfo -ArgumentList $root
+            if ($drive.AvailableFreeSpace -lt $byDrive[$root]) {
+                $lowSpace += [pscustomobject]@{ Root = $root; Free = $drive.AvailableFreeSpace; Required = $byDrive[$root] }
+            }
+        }
+        catch {
+            Write-Log "Could not estimate free disk space for '$root': $($_.Exception.Message)" Yellow
+        }
+    }
+    if ($lowSpace.Count -gt 0) {
+        Write-Log 'Estimated disk-space requirements are not guarantees; actual usage varies.' Yellow
+        foreach ($drive in $lowSpace) {
+            Write-Log ("Drive {0}: approximately {1:N1} GiB available; estimated {2:N1} GiB needed." -f
+                $drive.Root, ($drive.Free / 1GB), ($drive.Required / 1GB)) Yellow
+        }
+        if (-not (Confirm-Action 'Continue despite the estimated disk-space shortage?' $false)) {
+            Stop-WithError 'Build cancelled because the available disk space may be insufficient.'
+        }
+    }
+    else {
+        Write-Log 'Disk-space preflight passed the rough estimates; actual usage may vary.' Green
+    }
+}
+
+function Apply-BackupRetention {
+    param([string]$CurrentBackup)
+
+    if (-not (Test-Path -LiteralPath $CurrentBackup -PathType Container)) { return }
+    $currentMetadataPath = Join-Path $CurrentBackup 'aiu-backup.json'
+    if (-not (Test-Path -LiteralPath $currentMetadataPath -PathType Leaf)) { return }
+    try {
+        $currentMetadata = Get-Content -LiteralPath $currentMetadataPath -Raw -Encoding UTF8 | ConvertFrom-Json
+        $currentInstallation = Get-NormalizedDirectoryPath ([string]$currentMetadata.InstallationDirectory)
+    }
+    catch {
+        Write-Log "Could not validate the new backup metadata; older backups were retained. $($_.Exception.Message)" Yellow
+        return
+    }
+    $older = @()
+    foreach ($backup in (Get-RecognizedBackups)) {
+        if ($backup.Directory -eq $CurrentBackup) { continue }
+        $oldInstallation = Get-NormalizedDirectoryPath ([string]$backup.Metadata.InstallationDirectory)
+        if ($oldInstallation.Equals($currentInstallation, [StringComparison]::OrdinalIgnoreCase)) {
+            $older += Get-Item -LiteralPath $backup.Directory
+        }
+    }
+    if ($older.Count -eq 0 -or $script:Config.BackupRetention -eq 'KeepAll') { return }
+    if ($script:Config.BackupRetention -eq 'Ask') {
+        Write-Host 'Older AIU-managed backups eligible for removal:' -ForegroundColor Yellow
+        foreach ($directory in $older) {
+            try {
+                $metadata = Get-Content -LiteralPath (Join-Path $directory.FullName 'aiu-backup.json') -Raw | ConvertFrom-Json
+                Write-Host ("  {0}  revision {1}  ({2:N1} MiB)" -f $directory.FullName, $metadata.SourceRevision, ((Get-DirectorySize $directory.FullName) / 1MB))
+            }
+            catch { Write-Log "Skipping unrecognized backup metadata in '$($directory.FullName)'." Yellow }
+        }
+        if (-not (Confirm-Action 'Delete these older backups now? The new verified backup will be retained.' $false)) { return }
+    }
+    foreach ($directory in $older) {
+        try {
+            Remove-Item -LiteralPath $directory.FullName -Recurse -Force
+            Write-Log "Removed older AIU backup: $($directory.FullName)" Yellow
+        }
+        catch {
+            Write-Log "Could not remove older AIU backup '$($directory.FullName)': $($_.Exception.Message)" Yellow
+        }
+    }
+}
+
+function Get-ValidatedStageManifest {
+    param([string]$StageDirectory, [string]$SourceRevision)
+
+    $markerPath = "$StageDirectory.aiu-stage.json"
+    if (-not (Test-Path -LiteralPath $markerPath -PathType Leaf)) { return $null }
+    try {
+        $marker = Get-Content -LiteralPath $markerPath -Raw -Encoding UTF8 | ConvertFrom-Json
+        if ($marker.ManagedBy -ne 'AsepriteMasterUpdater' -or $marker.SourceRevision -ne $SourceRevision) { return $null }
+        $expectedHashes = ConvertTo-Hashtable $marker.Hashes
+        $expectedFiles = @($marker.Files)
+        $actualManifest = Get-FileManifest $StageDirectory
+        if ($expectedFiles.Count -ne $actualManifest.Count) { return $null }
+        foreach ($relativeValue in $expectedFiles) {
+            $relative = [string]$relativeValue
+            if (-not $actualManifest.ContainsKey($relative) -or
+                -not $expectedHashes.ContainsKey($relative) -or
+                $actualManifest[$relative] -ne [string]$expectedHashes[$relative]) {
+                return $null
+            }
+        }
+        return $actualManifest
+    }
+    catch {
+        Write-Log "Could not validate staged build '$StageDirectory': $($_.Exception.Message)" Yellow
+        return $null
+    }
+}
+
 function Test-InstalledBuildMatchesStage {
-    param([string]$StageDirectory, [string]$DestinationDirectory)
+    param([string]$StageDirectory, [string]$DestinationDirectory, [string]$SourceRevision)
 
     if (-not (Test-Path -LiteralPath $StageDirectory -PathType Container) -or
         -not (Test-Path -LiteralPath (Join-Path $DestinationDirectory 'aseprite.exe') -PathType Leaf)) {
         return $false
     }
 
-    $manifest = Get-FileManifest $StageDirectory
+    $manifest = Get-ValidatedStageManifest $StageDirectory $SourceRevision
+    if (-not $manifest) { return $false }
     foreach ($relative in $manifest.Keys) {
         $target = Join-Path $DestinationDirectory $relative
         if (-not (Test-Path -LiteralPath $target -PathType Leaf)) { return $false }
@@ -843,25 +1509,296 @@ function Test-InstalledBuildMatchesStage {
             return $false
         }
     }
-    foreach ($file in (Get-ChildItem -LiteralPath $DestinationDirectory -File -Recurse -Force)) {
-        $relative = $file.FullName.Substring($DestinationDirectory.TrimEnd('\').Length + 1)
-        if (-not $manifest.ContainsKey($relative)) { return $false }
+    $managedFiles = @(Read-InstallManifest $DestinationDirectory)
+    foreach ($relative in $managedFiles) {
+        if (-not $manifest.ContainsKey([string]$relative)) { return $false }
     }
     return $true
 }
 
 function Offer-BackupCleanup {
-    $backupRoot = Join-Path $script:StateRoot 'backups'
+    # No-update checks must never trigger destructive backup cleanup.
+    return
+    $backupRoot = [string]$script:Config.BackupDirectory
     if (-not (Test-Path -LiteralPath $backupRoot -PathType Container)) { return }
 
-    $backups = @(Get-ChildItem -LiteralPath $backupRoot -Force)
-    if ($backups.Count -eq 0) { return }
-    if (Confirm-Action 'No Aseprite or required dependency updates were found. Delete previous backup files?' $false) {
-        foreach ($backup in $backups) {
-            Remove-Item -LiteralPath $backup.FullName -Recurse -Force
-        }
-        Write-Log 'Previous backup files were deleted.' Green
+    $backups = @(Get-RecognizedBackups)
+    if ($backups.Count -eq 0) {
+        Write-Log 'No recognized AIU backups are available to delete; unclassified files were left untouched.' Yellow
+        return
     }
+    Write-Host 'The following AIU-managed backups will be deleted:' -ForegroundColor Yellow
+    foreach ($backup in $backups) {
+        Write-Host ("  {0} | revision {1} | {2:N1} MiB" -f
+            $backup.Directory, $backup.Metadata.SourceRevision, ($backup.Size / 1MB))
+    }
+    if (Confirm-Action 'No Aseprite or required dependency updates were found. Delete only these listed backup folders?' $false) {
+        foreach ($backup in $backups) {
+            Remove-Item -LiteralPath $backup.Directory -Recurse -Force
+        }
+        Write-Log 'Recognized AIU backup files were deleted. Unclassified files were retained.' Green
+    }
+}
+
+function Get-ManagedDependencyCaches {
+    $roots = @(
+        @{ Path = (Join-Path $script:Config.DependencyCacheDirectory 'tools\cmake'); Component = 'CMake' },
+        @{ Path = (Join-Path $script:Config.DependencyCacheDirectory 'tools\ninja'); Component = 'Ninja' },
+        @{ Path = (Join-Path $script:Config.DependencyCacheDirectory 'skia'); Component = 'Skia' }
+    )
+    $managed = @()
+    foreach ($root in $roots) {
+        if (-not (Test-Path -LiteralPath $root.Path -PathType Container)) { continue }
+        foreach ($directory in (Get-ChildItem -LiteralPath $root.Path -Directory -Force)) {
+            if (($directory.Attributes -band [IO.FileAttributes]::ReparsePoint) -ne 0) {
+                Write-Log "Ignoring linked dependency cache directory: $($directory.FullName)" Yellow
+                continue
+            }
+            $markerPath = Join-Path $directory.FullName '.aiu-cache.json'
+            if (-not (Test-Path -LiteralPath $markerPath -PathType Leaf)) { continue }
+            try {
+                $marker = Get-Content -LiteralPath $markerPath -Raw -Encoding UTF8 | ConvertFrom-Json
+                if ($marker.ManagedBy -eq 'AsepriteMasterUpdater' -and $marker.Component -eq $root.Component -and $marker.Complete) {
+                    $managed += [pscustomobject]@{
+                        Directory = $directory.FullName
+                        Component = $root.Component
+                        Version = [string]$marker.Version
+                        Size = Get-DirectorySize $directory.FullName
+                        Files = @($marker.Files)
+                        Hashes = ConvertTo-Hashtable $marker.Hashes
+                    }
+                }
+            }
+            catch { Write-Log "Ignoring invalid dependency ownership marker: $markerPath" Yellow }
+        }
+    }
+    return @($managed)
+}
+
+function Offer-DependencyCleanup {
+    $caches = @(Get-ManagedDependencyCaches)
+    if ($caches.Count -eq 0) {
+        Write-Log 'No positively identified portable dependency caches are available for cleanup.' Gray
+        return
+    }
+    Write-Host 'Portable dependency caches eligible for deletion (Git and Visual Studio are system-wide and will not be touched):' -ForegroundColor Yellow
+    foreach ($cache in $caches) {
+        Write-Host ("  {0} {1} | {2:N1} MiB | {3}" -f $cache.Component, $cache.Version, ($cache.Size / 1MB), $cache.Directory)
+    }
+    $remove = Confirm-Action 'Delete only these marked portable caches? They may need to be downloaded again next time.' ([bool]$script:Config.CleanupDependenciesAfterInstall)
+    $script:Config.CleanupDependenciesAfterInstall = $remove
+    Save-Config
+    if (-not $remove) { return }
+    foreach ($cache in $caches) {
+        foreach ($relative in $cache.Files) {
+            if ([string]::IsNullOrWhiteSpace([string]$relative) -or [IO.Path]::IsPathRooted([string]$relative) -or
+                ([string]$relative).Split([char[]]@('\', '/')) -contains '..') {
+                Write-Log "Skipping unsafe path in dependency-cache marker: $relative" Yellow
+                continue
+            }
+            $filePath = [IO.Path]::GetFullPath((Join-Path $cache.Directory ([string]$relative)))
+            if (-not $filePath.StartsWith((Get-NormalizedDirectoryPath $cache.Directory) + '\', [StringComparison]::OrdinalIgnoreCase)) {
+                Write-Log "Skipping dependency-cache file outside its directory: $filePath" Yellow
+                continue
+            }
+            if (-not (Test-Path -LiteralPath $filePath -PathType Leaf)) { continue }
+            $cacheRoot = Get-NormalizedDirectoryPath $cache.Directory
+            $relativeParts = ([string]$relative).Split([char[]]@('\', '/'))
+            $currentPath = $cacheRoot
+            $hasReparsePoint = $false
+            foreach ($part in $relativeParts) {
+                if ([string]::IsNullOrWhiteSpace($part)) { continue }
+                $currentPath = Join-Path $currentPath $part
+                if (Test-Path -LiteralPath $currentPath) {
+                    $currentItem = Get-Item -LiteralPath $currentPath -Force
+                    if (($currentItem.Attributes -band [IO.FileAttributes]::ReparsePoint) -ne 0) {
+                        $hasReparsePoint = $true
+                        break
+                    }
+                }
+            }
+            if ($hasReparsePoint) {
+                Write-Log "Retaining dependency-cache file whose path contains a junction or symbolic link: $filePath" Yellow
+                continue
+            }
+            try {
+                $expected = [string]$cache.Hashes[[string]$relative]
+                $actual = (Get-FileHash -LiteralPath $filePath -Algorithm SHA256).Hash.ToLowerInvariant()
+                if (-not $expected -or $actual -ne $expected.ToLowerInvariant()) {
+                    Write-Log "Retaining unclassified or changed cache file: $filePath" Yellow
+                    continue
+                }
+                Remove-Item -LiteralPath $filePath -Force
+            }
+            catch { Write-Log "Could not remove managed cache file '$filePath': $($_.Exception.Message)" Yellow }
+        }
+        $markerPath = Join-Path $cache.Directory '.aiu-cache.json'
+        if (Test-Path -LiteralPath $markerPath -PathType Leaf) { Remove-Item -LiteralPath $markerPath -Force }
+        $emptyDirectories = Get-ChildItem -LiteralPath $cache.Directory -Directory -Recurse -Force -ErrorAction SilentlyContinue |
+            Sort-Object { $_.FullName.Length } -Descending
+        foreach ($emptyDirectory in $emptyDirectories) {
+            if (@(Get-ChildItem -LiteralPath $emptyDirectory.FullName -Force -ErrorAction SilentlyContinue).Count -eq 0) {
+                Remove-Item -LiteralPath $emptyDirectory.FullName -Force
+            }
+        }
+        $remaining = @(Get-ChildItem -LiteralPath $cache.Directory -Force -ErrorAction SilentlyContinue)
+        if ($remaining.Count -eq 0) {
+            Remove-Item -LiteralPath $cache.Directory -Force
+            Write-Log "Removed portable $($cache.Component) cache $($cache.Version)." Yellow
+        }
+        else {
+            Write-Log "Unclassified files remain in '$($cache.Directory)' and were preserved." Yellow
+        }
+    }
+    $script:DependenciesRemoved = $true
+    Write-Log 'System-wide Git, Visual Studio, and Windows SDK installations were retained.' Green
+}
+
+function Clean-AbandonedTemporaryRuns {
+    $temporaryRoot = [string]$script:Config.TemporaryDirectory
+    if (-not (Test-Path -LiteralPath $temporaryRoot -PathType Container)) { return }
+    foreach ($directory in (Get-ChildItem -LiteralPath $temporaryRoot -Directory -Force |
+        Where-Object { $_.Name -like 'restore-*' })) {
+        if (($directory.Attributes -band [IO.FileAttributes]::ReparsePoint) -ne 0) { continue }
+        $markerPath = "$($directory.FullName).aiu-temp.json"
+        if (-not (Test-Path -LiteralPath $markerPath -PathType Leaf)) { continue }
+        try {
+            if (Test-ValidatedRestoreTemp $directory.FullName) {
+                Remove-Item -LiteralPath $directory.FullName -Recurse -Force
+                Remove-Item -LiteralPath $markerPath -Force
+                $script:CleanedTemporaryRuns++
+                Write-Log "Removed abandoned temporary restore staging: $($directory.FullName)" Yellow
+            }
+            else {
+                Write-Log "Temporary restore staging was modified or incomplete and was retained: $($directory.FullName)" Yellow
+            }
+        }
+        catch { Write-Log "Could not safely classify temporary directory '$($directory.FullName)'; it was retained." Yellow }
+    }
+}
+
+function Test-ValidatedRestoreTemp {
+    param([string]$Directory)
+    $markerPath = "$Directory.aiu-temp.json"
+    if (-not (Test-Path -LiteralPath $markerPath -PathType Leaf)) { return $false }
+    try {
+        $marker = Get-Content -LiteralPath $markerPath -Raw -Encoding UTF8 | ConvertFrom-Json
+        if ($marker.ManagedBy -ne 'AsepriteMasterUpdater' -or $marker.Type -ne 'backup-restore' -or -not $marker.Complete) { return $false }
+        $expectedHashes = ConvertTo-Hashtable $marker.Hashes
+        $files = @($marker.Files)
+        $actual = Get-FileManifest $Directory
+        if ($files.Count -ne $actual.Count) { return $false }
+        foreach ($relativeValue in $files) {
+            $relative = [string]$relativeValue
+            if (-not $actual.ContainsKey($relative) -or
+                -not $expectedHashes.ContainsKey($relative) -or
+                $actual[$relative] -ne [string]$expectedHashes[$relative]) { return $false }
+        }
+        return $true
+    }
+    catch { return $false }
+}
+
+function Add-UnclassifiedPath {
+    param([System.Collections.Generic.List[string]]$Collection, [string]$Path)
+    if (Test-Path -LiteralPath $Path -PathType Container) {
+        $files = @(Get-ChildItem -LiteralPath $Path -File -Recurse -Force -ErrorAction SilentlyContinue)
+        if ($files.Count -gt 0) {
+            foreach ($file in $files) { $Collection.Add($file.FullName) }
+            return
+        }
+    }
+    $Collection.Add($Path)
+}
+
+function Report-UnclassifiedFiles {
+    $unclassified = New-Object 'System.Collections.Generic.List[string]'
+    $temporaryRoot = [string]$script:Config.TemporaryDirectory
+    if (Test-Path -LiteralPath $temporaryRoot -PathType Container) {
+        foreach ($item in (Get-ChildItem -LiteralPath $temporaryRoot -Force)) {
+            if ($item.Name -ieq 'staging' -and $item.PSIsContainer) {
+                foreach ($stage in (Get-ChildItem -LiteralPath $item.FullName -Directory -Force)) {
+                    $stageMarkerPath = "$($stage.FullName).aiu-stage.json"
+                    $sourceRevision = $null
+                    if (Test-Path -LiteralPath $stageMarkerPath -PathType Leaf) {
+                        try { $sourceRevision = [string]((Get-Content -LiteralPath $stageMarkerPath -Raw -Encoding UTF8 | ConvertFrom-Json).SourceRevision) }
+                        catch { Write-Log "Could not read staging marker '$stageMarkerPath'." Yellow }
+                    }
+                    if (-not $sourceRevision -or -not (Get-ValidatedStageManifest $stage.FullName $sourceRevision)) {
+                        Add-UnclassifiedPath $unclassified $stage.FullName
+                    }
+                }
+                continue
+            }
+            if ($item.Name -like 'restore-*' -and (Test-ValidatedRestoreTemp $item.FullName)) { continue }
+            Add-UnclassifiedPath $unclassified $item.FullName
+        }
+    }
+    foreach ($root in @(
+        (Join-Path $script:Config.DependencyCacheDirectory 'tools\cmake'),
+        (Join-Path $script:Config.DependencyCacheDirectory 'tools\ninja'),
+        (Join-Path $script:Config.DependencyCacheDirectory 'skia')
+    )) {
+        if (-not (Test-Path -LiteralPath $root -PathType Container)) { continue }
+        foreach ($item in (Get-ChildItem -LiteralPath $root -Force)) {
+            $markerPath = Join-Path $item.FullName '.aiu-cache.json'
+            if ($item.PSIsContainer -and (Test-Path -LiteralPath $markerPath -PathType Leaf)) {
+                try {
+                    $marker = Get-Content -LiteralPath $markerPath -Raw -Encoding UTF8 | ConvertFrom-Json
+                    if ($marker.Complete) {
+                        $hashes = ConvertTo-Hashtable $marker.Hashes
+                        foreach ($file in (Get-ChildItem -LiteralPath $item.FullName -File -Recurse -Force)) {
+                            if ($file.FullName -eq $markerPath) { continue }
+                            $relative = $file.FullName.Substring($item.FullName.TrimEnd('\').Length + 1)
+                            $expected = [string]$hashes[$relative]
+                            $actual = (Get-FileHash -LiteralPath $file.FullName -Algorithm SHA256).Hash.ToLowerInvariant()
+                            if (-not $expected -or $actual -ne $expected.ToLowerInvariant()) { $unclassified.Add($file.FullName) }
+                        }
+                        continue
+                    }
+                }
+                catch { Write-Log "Could not classify dependency cache '$($item.FullName)': $($_.Exception.Message)" Yellow }
+            }
+            Add-UnclassifiedPath $unclassified $item.FullName
+        }
+    }
+    $backupRoot = [string]$script:Config.BackupDirectory
+    if (Test-Path -LiteralPath $backupRoot -PathType Container) {
+        $recognizedBackupPaths = @((Get-RecognizedBackups | ForEach-Object { $_.Directory }))
+        foreach ($item in (Get-ChildItem -LiteralPath $backupRoot -Force)) {
+            if ($item.PSIsContainer -and $recognizedBackupPaths -contains $item.FullName) { continue }
+            Add-UnclassifiedPath $unclassified $item.FullName
+        }
+    }
+    if ($unclassified.Count -gt 0) {
+        Write-Log 'Unclassified files/directories in AIU-managed roots were left untouched:' Yellow
+        foreach ($path in $unclassified) { Write-Host "  $path" -ForegroundColor Yellow }
+    }
+    else {
+        Write-Log 'No unclassified files were found in the inspected AIU-managed roots.' Green
+    }
+}
+
+function Write-FinalSummary {
+    param([string]$Channel, [string]$Revision, [string]$InstallationDirectory)
+    Write-Host ''
+    Write-Host 'Final summary' -ForegroundColor Cyan
+    Write-Host "  Channel/source revision: $Channel / $Revision"
+    Write-Host "  Installation:            $InstallationDirectory"
+    if ($script:LastBackupDirectory) {
+        Write-Host "  Previous version backup: $script:LastBackupDirectory"
+    }
+    else {
+        Write-Host '  Previous version backup: none created for this operation'
+    }
+    if ($script:DependenciesRemoved) {
+        Write-Host '  Portable dependencies:   removed by your choice; they may be downloaded again'
+    }
+    else {
+        Write-Host '  Portable dependencies:   retained'
+    }
+    Write-Host "  Abandoned temp runs cleaned: $script:CleanedTemporaryRuns"
+    Write-Host '  Unknown files:           reported if present and left untouched'
 }
 
 function Stop-AsepriteBeforeInstall {
@@ -897,38 +1834,244 @@ function Stop-AsepriteBeforeInstall {
     }
 }
 
-function Select-InstallDirectory {
-    $saved = [string]$script:State.InstallDir
-    if ($saved -and (Test-Path -LiteralPath $saved -PathType Container)) {
-        return [IO.Path]::GetFullPath($saved)
+function Test-AsepriteInstallation {
+    param([string]$Path)
+
+    if (Test-Path -LiteralPath $Path -PathType Container) {
+        $directory = Get-Item -LiteralPath $Path -Force
+        if (($directory.Attributes -band [IO.FileAttributes]::ReparsePoint) -ne 0) { return $false }
+    }
+    if (-not (Test-Path -LiteralPath (Join-Path $Path 'aseprite.exe') -PathType Leaf)) { return $false }
+    $dataDirectory = Join-Path $Path 'data'
+    if (-not (Test-Path -LiteralPath $dataDirectory -PathType Container)) { return $false }
+    $dataItem = Get-Item -LiteralPath $dataDirectory -Force
+    if (($dataItem.Attributes -band [IO.FileAttributes]::ReparsePoint) -ne 0) { return $false }
+    $recognizedItems = @('palettes', 'gui', 'keys', 'scripts', 'extensions', 'masks', 'brushes', 'fonts', 'shaders', 'themes')
+    $presentItems = 0
+    foreach ($item in $recognizedItems) {
+        if (Test-Path -LiteralPath (Join-Path $dataDirectory $item)) { $presentItems++ }
+    }
+    return ($presentItems -ge 1)
+}
+
+function Assert-SafeInstallDirectory {
+    param([string]$Path)
+    $normalized = Get-NormalizedDirectoryPath $Path
+    $pathRoot = [IO.Path]::GetPathRoot($normalized)
+    $currentPath = $pathRoot
+    $remainingPath = $normalized.Substring($pathRoot.Length)
+    foreach ($part in ($remainingPath -split '[\\/]')) {
+        if ([string]::IsNullOrWhiteSpace($part)) { continue }
+        $currentPath = Join-Path $currentPath $part
+        if (Test-Path -LiteralPath $currentPath -PathType Container) {
+            $pathItem = Get-Item -LiteralPath $currentPath -Force
+            if (($pathItem.Attributes -band [IO.FileAttributes]::ReparsePoint) -ne 0) {
+                Stop-WithError "Refusing to install through a junction or symbolic link: $currentPath"
+            }
+        }
+    }
+    $protected = @(
+        [IO.Path]::GetPathRoot($normalized),
+        $env:USERPROFILE,
+        [Environment]::GetFolderPath('Desktop'),
+        [Environment]::GetFolderPath('MyDocuments')
+    ) | Where-Object { -not [string]::IsNullOrWhiteSpace($_) }
+    foreach ($protectedPath in $protected) {
+        if ($normalized.Equals((Get-NormalizedDirectoryPath $protectedPath), [StringComparison]::OrdinalIgnoreCase)) {
+            Stop-WithError "Refusing to install into a protected folder: $Path"
+        }
+    }
+    if (Test-Path -LiteralPath $Path -PathType Container) {
+        $directory = Get-Item -LiteralPath $Path -Force
+        if (($directory.Attributes -band [IO.FileAttributes]::ReparsePoint) -ne 0) {
+            Stop-WithError "Refusing to install through a junction or symbolic link: $Path"
+        }
+    }
+    foreach ($managedPath in @(
+        [string]$script:StateRoot,
+        [string]$script:Config.DependencyCacheDirectory,
+        [string]$script:Config.TemporaryDirectory,
+        [string]$script:Config.BackupDirectory,
+        [string]$script:Config.LogDirectory,
+        [string]$script:Config.BuildDirectory
+    ) | Where-Object { -not [string]::IsNullOrWhiteSpace($_) }) {
+        $normalizedManagedPath = Get-NormalizedDirectoryPath $managedPath
+        if ($normalized.Equals($normalizedManagedPath, [StringComparison]::OrdinalIgnoreCase) -or
+            $normalized.StartsWith($normalizedManagedPath + '\', [StringComparison]::OrdinalIgnoreCase) -or
+            $normalizedManagedPath.StartsWith($normalized + '\', [StringComparison]::OrdinalIgnoreCase)) {
+            Stop-WithError "The installation directory overlaps an AIU configuration/cache directory: $managedPath"
+        }
+    }
+    $sourceDirectory = if ($script:SourceDir) { [string]$script:SourceDir } else { [string]$script:Config.SourceDirectory }
+    if ($sourceDirectory) {
+        $sourcePath = Get-NormalizedDirectoryPath $sourceDirectory
+        if ($normalized.Equals($sourcePath, [StringComparison]::OrdinalIgnoreCase) -or
+            $normalized.StartsWith($sourcePath + '\', [StringComparison]::OrdinalIgnoreCase) -or
+            $sourcePath.StartsWith($normalized + '\', [StringComparison]::OrdinalIgnoreCase)) {
+            Stop-WithError 'The installation folder must not overlap the Aseprite source repository.'
+        }
+    }
+}
+
+function Assert-NoReparsePointInInstallPath {
+    param([string]$InstallDirectory, [string]$RelativePath)
+    $current = Get-NormalizedDirectoryPath $InstallDirectory
+    $parts = [string]$RelativePath -split '[\\/]'
+    foreach ($part in $parts) {
+        $current = Join-Path $current $part
+        if (Test-Path -LiteralPath $current) {
+            $item = Get-Item -LiteralPath $current -Force
+            if (($item.Attributes -band [IO.FileAttributes]::ReparsePoint) -ne 0) {
+                Stop-WithError "Refusing to modify a file through a junction or symbolic link: $current"
+            }
+        }
+    }
+}
+
+function Add-InstallationCandidate {
+    param([System.Collections.Generic.List[string]]$Candidates, [string]$Path)
+    if (-not (Test-Path -LiteralPath $Path -PathType Container)) { return }
+    $fullPath = Get-NormalizedDirectoryPath $Path
+    if ((Test-AsepriteInstallation $fullPath) -and
+        -not ($Candidates | Where-Object { $_.Equals($fullPath, [StringComparison]::OrdinalIgnoreCase) })) {
+        $Candidates.Add($fullPath)
+    }
+}
+
+function Find-InstallationsNearUpdater {
+    $candidates = New-Object 'System.Collections.Generic.List[string]'
+    if (-not $BatPath) { return @() }
+    $updaterDirectory = Split-Path -Parent ([IO.Path]::GetFullPath($BatPath))
+    Add-InstallationCandidate $candidates $updaterDirectory
+
+    $knownContainers = @('Aseprite', 'Aseprite-install', 'Aseprite-installations', 'installations', 'versions', 'stable', 'beta', 'development')
+    foreach ($child in (Get-ChildItem -LiteralPath $updaterDirectory -Directory -Force -ErrorAction SilentlyContinue)) {
+        Add-InstallationCandidate $candidates $child.FullName
+        if ($child.Name -match '^(?i:aseprite|installations|versions|stable|beta|development)') {
+            foreach ($nested in (Get-ChildItem -LiteralPath $child.FullName -Directory -Force -ErrorAction SilentlyContinue)) {
+                Add-InstallationCandidate $candidates $nested.FullName
+            }
+        }
+    }
+    foreach ($container in $knownContainers) {
+        $containerPath = Join-Path $updaterDirectory $container
+        if (Test-Path -LiteralPath $containerPath -PathType Container) {
+            foreach ($nested in (Get-ChildItem -LiteralPath $containerPath -Directory -Force -ErrorAction SilentlyContinue)) {
+                Add-InstallationCandidate $candidates $nested.FullName
+            }
+        }
     }
 
-    $default = Join-Path $env:LOCALAPPDATA 'Programs\Aseprite'
-    if (-not (Test-Path -LiteralPath $default -PathType Container)) {
-        New-Item -ItemType Directory -Path $default -Force | Out-Null
+    $saved = [string]$script:Config.InstallationDirectory
+    if ($saved) { Add-InstallationCandidate $candidates $saved }
+    if ($script:Config.Installations -is [System.Collections.IDictionary]) {
+        foreach ($savedInstall in $script:Config.Installations.Values) {
+            if ($savedInstall) { Add-InstallationCandidate $candidates ([string]$savedInstall) }
+        }
     }
-    $selected = Select-Folder 'Select the folder where Aseprite should be installed.' $default
-    if ([string]::IsNullOrWhiteSpace($selected)) { Stop-WithError 'No installation folder was selected.' }
-    return [IO.Path]::GetFullPath($selected)
+    return @($candidates.ToArray())
+}
+
+function Select-InstallDirectory {
+    while ($true) {
+        if ($script:Channel -and $script:Config.Installations -is [System.Collections.IDictionary]) {
+            $channelPath = [string]$script:Config.Installations[$script:Channel]
+            if ($channelPath -and (Test-AsepriteInstallation $channelPath)) {
+                Write-Host "Configured $($script:Channel) installation: $channelPath" -ForegroundColor Cyan
+                if (Confirm-Action 'Use this channel installation directory?' $true) {
+                    $script:Config.InstallationDirectory = [IO.Path]::GetFullPath($channelPath)
+                    return $script:Config.InstallationDirectory
+                }
+            }
+            elseif ($channelPath) {
+                Write-Log "Saved $($script:Channel) installation directory is missing or invalid: $channelPath" Yellow
+            }
+        }
+        $detected = @(Find-InstallationsNearUpdater)
+        if ($detected.Count -gt 0) {
+            Write-Host ''
+            Write-Host 'Recognized Aseprite installation(s):' -ForegroundColor Cyan
+            for ($index = 0; $index -lt $detected.Count; $index++) {
+                Write-Host ("  [{0}] {1}" -f ($index + 1), $detected[$index])
+            }
+            if ($detected.Count -eq 1) {
+                if (Confirm-Action "Use this installation directory?" $true) {
+                    $script:Config.InstallationDirectory = $detected[0]
+                    if ($script:Config.Installations -is [System.Collections.IDictionary] -and $script:Channel) {
+                        $script:Config.Installations[$script:Channel] = $detected[0]
+                    }
+                    return $detected[0]
+                }
+            }
+            else {
+                $choice = Read-Host 'Type a number to select an installation, or press Enter for other options'
+                $selectedIndex = 0
+                if ([int]::TryParse($choice, [ref]$selectedIndex) -and $selectedIndex -ge 1 -and $selectedIndex -le $detected.Count) {
+                    $script:Config.InstallationDirectory = $detected[$selectedIndex - 1]
+                    if ($script:Config.Installations -is [System.Collections.IDictionary] -and $script:Channel) {
+                        $script:Config.Installations[$script:Channel] = $script:Config.InstallationDirectory
+                    }
+                    return $detected[$selectedIndex - 1]
+                }
+            }
+        }
+        else {
+            Write-Log 'No recognized Aseprite installation was found beside the updater.' Yellow
+        }
+
+        Write-Host 'Choose: [1] select an existing installation  [2] specify a new installation directory  [3] retry detection  [4] exit'
+        switch ((Read-Host 'Select an option').Trim()) {
+            '1' {
+                $selected = Select-Folder 'Select an existing Aseprite installation folder.' (Split-Path -Parent ([IO.Path]::GetFullPath($BatPath)))
+                if (-not $selected) { continue }
+                if (-not (Test-AsepriteInstallation $selected)) {
+                    Write-Log 'The selected folder does not contain both aseprite.exe and recognizable Aseprite data.' Red
+                    continue
+                }
+                $script:Config.InstallationDirectory = [IO.Path]::GetFullPath($selected)
+                if ($script:Config.Installations -is [System.Collections.IDictionary] -and $script:Channel) {
+                    $script:Config.Installations[$script:Channel] = $script:Config.InstallationDirectory
+                }
+                return $script:Config.InstallationDirectory
+            }
+            '2' {
+                $newPath = (Read-Host 'Enter the full path for the new installation directory').Trim().Trim('"')
+                if ([string]::IsNullOrWhiteSpace($newPath)) { continue }
+                $newPath = [IO.Path]::GetFullPath($newPath)
+                if (Test-Path -LiteralPath $newPath -PathType Container) {
+                    if (-not (Test-IsEmptyDirectory $newPath)) {
+                        Write-Log 'The new installation directory already exists and is not empty. Choose an existing installation or another folder.' Red
+                        continue
+                    }
+                }
+                $script:Config.InstallationDirectory = $newPath
+                if ($script:Config.Installations -is [System.Collections.IDictionary] -and $script:Channel) {
+                    $script:Config.Installations[$script:Channel] = $newPath
+                }
+                return $newPath
+            }
+            '3' { continue }
+            '4' { Stop-WithError 'Installation selection cancelled by the user.' }
+            default { Write-Log 'Invalid selection.' Yellow }
+        }
+    }
 }
 
 function Install-StagedBuild {
-    param([string]$StageDirectory, [string]$DestinationDirectory)
+    param([string]$StageDirectory, [string]$DestinationDirectory, [string]$Commit)
 
     if (-not (Test-Path -LiteralPath (Join-Path $StageDirectory 'aseprite.exe') -PathType Leaf)) {
         Stop-WithError 'The staged build does not contain aseprite.exe.'
     }
+    Assert-SafeInstallDirectory $DestinationDirectory
 
     $stageManifest = Get-FileManifest $StageDirectory
     $existingExecutable = Test-Path -LiteralPath (Join-Path $DestinationDirectory 'aseprite.exe') -PathType Leaf
     $obsoleteFiles = @()
+    $managedFiles = @(Read-InstallManifest $DestinationDirectory)
     if ($existingExecutable) {
-        $destinationFullPath = [IO.Path]::GetFullPath($DestinationDirectory)
-        $normalizeDirectoryPath = {
-            param([string]$Path)
-            return [IO.Path]::GetFullPath($Path).TrimEnd([char[]]@('\', '/'))
-        }
-        $normalizedDestination = & $normalizeDirectoryPath $destinationFullPath
+        $destinationFullPath = Get-NormalizedDirectoryPath $DestinationDirectory
+        $normalizedDestination = $destinationFullPath
         $protectedPaths = @(
             [IO.Path]::GetPathRoot($destinationFullPath),
             $env:USERPROFILE,
@@ -936,16 +2079,23 @@ function Install-StagedBuild {
             [Environment]::GetFolderPath('MyDocuments')
         ) | Where-Object { -not [string]::IsNullOrWhiteSpace($_) }
 
-        foreach ($file in (Get-ChildItem -LiteralPath $DestinationDirectory -File -Recurse -Force)) {
-            $relative = $file.FullName.Substring($destinationFullPath.TrimEnd('\').Length + 1)
+        foreach ($relative in $managedFiles) {
+            $relative = [string]$relative
             if (-not $stageManifest.ContainsKey($relative)) {
-                $obsoleteFiles += $file
+                $managedPath = [IO.Path]::GetFullPath((Join-Path $destinationFullPath $relative))
+                if (-not $managedPath.StartsWith($normalizedDestination + '\', [StringComparison]::OrdinalIgnoreCase)) {
+                    Stop-WithError "The managed-file manifest path escapes the installation folder: $relative"
+                }
+                Assert-NoReparsePointInInstallPath $destinationFullPath $relative
+                if (Test-Path -LiteralPath $managedPath -PathType Leaf) {
+                    $obsoleteFiles += [pscustomobject]@{ FullName = $managedPath; Relative = $relative }
+                }
             }
         }
 
         if ($obsoleteFiles.Count -gt 0) {
             foreach ($protectedPath in $protectedPaths) {
-                if ((& $normalizeDirectoryPath $protectedPath).Equals(
+                if ((Get-NormalizedDirectoryPath $protectedPath).Equals(
                     $normalizedDestination,
                     [StringComparison]::OrdinalIgnoreCase
                 )) {
@@ -953,7 +2103,7 @@ function Install-StagedBuild {
                 }
             }
 
-            $normalizedStateRoot = & $normalizeDirectoryPath $script:StateRoot
+            $normalizedStateRoot = Get-NormalizedDirectoryPath $script:StateRoot
             if ($normalizedDestination.Equals($normalizedStateRoot, [StringComparison]::OrdinalIgnoreCase) -or
                 $normalizedDestination.StartsWith($normalizedStateRoot + '\', [StringComparison]::OrdinalIgnoreCase) -or
                 $normalizedStateRoot.StartsWith($normalizedDestination + '\', [StringComparison]::OrdinalIgnoreCase)) {
@@ -965,6 +2115,10 @@ function Install-StagedBuild {
     $needsInstall = ($obsoleteFiles.Count -gt 0)
     foreach ($relative in $stageManifest.Keys) {
         $target = Join-Path $DestinationDirectory $relative
+        Assert-NoReparsePointInInstallPath $DestinationDirectory $relative
+        if (Test-Path -LiteralPath $target -PathType Container) {
+            Stop-WithError "A directory blocks installation of the staged file '$relative': $target"
+        }
         if (-not (Test-Path -LiteralPath $target -PathType Leaf)) { $needsInstall = $true; break }
         $targetHash = (Get-FileHash -LiteralPath $target -Algorithm SHA256).Hash.ToLowerInvariant()
         if ($targetHash -ne $stageManifest[$relative]) { $needsInstall = $true; break }
@@ -978,28 +2132,87 @@ function Install-StagedBuild {
     Stop-AsepriteBeforeInstall $DestinationDirectory
 
     $timestamp = Get-Date -Format 'yyyyMMdd-HHmmss'
-    $backupDirectory = Join-Path $script:StateRoot "backups\$timestamp"
+    $revisionLabel = if ($Commit) { $Commit.Substring(0, [Math]::Min(12, $Commit.Length)) } else { 'manual' }
+    $backupDirectory = Join-Path $script:Config.BackupDirectory ("{0}-{1}-{2}" -f $timestamp, $revisionLabel, ([Guid]::NewGuid().ToString('N').Substring(0, 6)))
     $changes = New-Object System.Collections.Generic.List[object]
+    $backupFiles = New-Object 'System.Collections.Generic.List[string]'
+    $backupHashes = @{}
+    $installManifestPath = Get-InstallManifestPath $DestinationDirectory
+    $hadInstallManifest = Test-Path -LiteralPath $installManifestPath -PathType Leaf
+    $previousInstallManifest = $null
+    if ($hadInstallManifest) { $previousInstallManifest = Get-Content -LiteralPath $installManifestPath -Raw -Encoding UTF8 }
 
     try {
         New-Item -ItemType Directory -Path $DestinationDirectory -Force | Out-Null
+        $snapshotPaths = @{}
+        if (Test-Path -LiteralPath $DestinationDirectory -PathType Container) {
+            foreach ($file in (Get-FilesWithoutReparsePoints $DestinationDirectory)) {
+                $relative = $file.FullName.Substring($DestinationDirectory.TrimEnd('\').Length + 1)
+                $snapshotPaths[$relative] = $file.FullName
+            }
+        }
+        foreach ($relative in ($snapshotPaths.Keys | Sort-Object)) {
+            Assert-NoReparsePointInInstallPath $DestinationDirectory $relative
+            $backup = Join-Path $backupDirectory $relative
+            New-Item -ItemType Directory -Path (Split-Path -Parent $backup) -Force | Out-Null
+            $expectedHash = (Get-FileHash -LiteralPath $snapshotPaths[$relative] -Algorithm SHA256).Hash.ToLowerInvariant()
+            Copy-Item -LiteralPath $snapshotPaths[$relative] -Destination $backup -Force
+            $actualHash = (Get-FileHash -LiteralPath $backup -Algorithm SHA256).Hash.ToLowerInvariant()
+            if ($actualHash -ne $expectedHash) { Stop-WithError "Backup verification failed for '$relative'." }
+            $backupFiles.Add($relative)
+            $backupHashes[$relative] = $expectedHash
+        }
+
         foreach ($relative in ($stageManifest.Keys | Sort-Object)) {
             $target = Join-Path $DestinationDirectory $relative
+            Assert-NoReparsePointInInstallPath $DestinationDirectory $relative
             $backup = Join-Path $backupDirectory $relative
             $existed = Test-Path -LiteralPath $target -PathType Leaf
-            if ($existed) {
+            if ($existed -and -not $backupHashes.ContainsKey($relative)) {
                 New-Item -ItemType Directory -Path (Split-Path -Parent $backup) -Force | Out-Null
+                $expectedHash = (Get-FileHash -LiteralPath $target -Algorithm SHA256).Hash.ToLowerInvariant()
                 Copy-Item -LiteralPath $target -Destination $backup -Force
+                $actualHash = (Get-FileHash -LiteralPath $backup -Algorithm SHA256).Hash.ToLowerInvariant()
+                if ($actualHash -ne $expectedHash) { Stop-WithError "Backup verification failed for '$relative'." }
+                $backupFiles.Add($relative)
+                $backupHashes[$relative] = $expectedHash
             }
             $changes.Add([pscustomobject]@{ Target = $target; Backup = $backup; Existed = $existed })
         }
 
         foreach ($file in $obsoleteFiles) {
-            $relative = $file.FullName.Substring($DestinationDirectory.TrimEnd('\').Length + 1)
-            $backup = Join-Path $backupDirectory $relative
-            New-Item -ItemType Directory -Path (Split-Path -Parent $backup) -Force | Out-Null
-            Copy-Item -LiteralPath $file.FullName -Destination $backup -Force
+            $backup = Join-Path $backupDirectory $file.Relative
+            if (-not $backupHashes.ContainsKey($file.Relative)) {
+                New-Item -ItemType Directory -Path (Split-Path -Parent $backup) -Force | Out-Null
+                $expectedHash = (Get-FileHash -LiteralPath $file.FullName -Algorithm SHA256).Hash.ToLowerInvariant()
+                Copy-Item -LiteralPath $file.FullName -Destination $backup -Force
+                $actualHash = (Get-FileHash -LiteralPath $backup -Algorithm SHA256).Hash.ToLowerInvariant()
+                if ($actualHash -ne $expectedHash) { Stop-WithError "Backup verification failed for '$($file.Relative)'." }
+                $backupFiles.Add($file.Relative)
+                $backupHashes[$file.Relative] = $expectedHash
+            }
             $changes.Add([pscustomobject]@{ Target = $file.FullName; Backup = $backup; Existed = $true })
+        }
+
+        if ($backupFiles.Count -gt 0) {
+            $backupMetadata = @{
+                Version = 1
+                InstallationDirectory = [IO.Path]::GetFullPath($DestinationDirectory)
+                SourceRevision = $Commit
+                CreatedUtc = (Get-Date).ToUniversalTime().ToString('o')
+                Complete = $true
+                Files = @($backupFiles.ToArray())
+                ManagedFiles = @($managedFiles)
+                Hashes = $backupHashes
+            }
+            $metadataPath = Join-Path $backupDirectory 'aiu-backup.json'
+            $backupMetadata | ConvertTo-Json -Depth 8 | Set-Content -LiteralPath $metadataPath -Encoding UTF8
+            foreach ($relative in $backupFiles) {
+                $backupPath = Join-Path $backupDirectory $relative
+                if ((Get-FileHash -LiteralPath $backupPath -Algorithm SHA256).Hash.ToLowerInvariant() -ne $backupHashes[$relative]) {
+                    Stop-WithError "Backup verification failed for '$relative'. The existing installation was not replaced."
+                }
+            }
         }
 
         foreach ($file in $obsoleteFiles) {
@@ -1018,9 +2231,11 @@ function Install-StagedBuild {
             $actual = (Get-FileHash -LiteralPath $target -Algorithm SHA256).Hash.ToLowerInvariant()
             if ($actual -ne $stageManifest[$relative]) { Stop-WithError "Post-install verification failed for '$relative'." }
         }
+        Save-InstallManifest $DestinationDirectory @($stageManifest.Keys)
     }
     catch {
         Write-Log 'Installation failed. Rolling back files changed by this run...' Red
+        $rollbackFailures = New-Object 'System.Collections.Generic.List[string]'
         $reverseChanges = $changes.ToArray()
         [Array]::Reverse($reverseChanges)
         foreach ($change in $reverseChanges) {
@@ -1028,20 +2243,211 @@ function Install-StagedBuild {
                 if ($change.Existed -and (Test-Path -LiteralPath $change.Backup -PathType Leaf)) {
                     New-Item -ItemType Directory -Path (Split-Path -Parent $change.Target) -Force | Out-Null
                     Copy-Item -LiteralPath $change.Backup -Destination $change.Target -Force
+                    $restoredHash = (Get-FileHash -LiteralPath $change.Target -Algorithm SHA256).Hash.ToLowerInvariant()
+                    $backupHash = (Get-FileHash -LiteralPath $change.Backup -Algorithm SHA256).Hash.ToLowerInvariant()
+                    if ($restoredHash -ne $backupHash) { $rollbackFailures.Add($change.Target) }
                 }
                 elseif (-not $change.Existed -and (Test-Path -LiteralPath $change.Target -PathType Leaf)) {
                     Remove-Item -LiteralPath $change.Target -Force
+                    if (Test-Path -LiteralPath $change.Target -PathType Leaf) { $rollbackFailures.Add($change.Target) }
                 }
+                elseif ($change.Existed) { $rollbackFailures.Add($change.Target) }
             }
-            catch { Write-Log "Rollback warning for $($change.Target): $($_.Exception.Message)" Yellow }
+            catch {
+                $rollbackFailures.Add($change.Target)
+                Write-Log "Rollback warning for $($change.Target): $($_.Exception.Message)" Yellow
+            }
+        }
+        try {
+            if ($hadInstallManifest) {
+                Set-Content -LiteralPath $installManifestPath -Value $previousInstallManifest -Encoding UTF8
+            }
+            elseif (Test-Path -LiteralPath $installManifestPath -PathType Leaf) {
+                Remove-Item -LiteralPath $installManifestPath -Force
+            }
+        }
+        catch { Write-Log "Rollback warning for installation manifest: $($_.Exception.Message)" Yellow }
+        if ($existingExecutable -and -not (Test-AsepriteInstallation $DestinationDirectory)) {
+            $rollbackFailures.Add($DestinationDirectory)
+        }
+        if ($rollbackFailures.Count -gt 0) {
+            Write-Log "Rollback could not be fully verified for: $($rollbackFailures -join ', ')" Red
+        }
+        else {
+            Write-Log 'Rollback file verification completed successfully.' Green
         }
         throw
     }
 
     if (Test-Path -LiteralPath $backupDirectory -PathType Container) {
-        Write-Log "Backup of replaced files saved to: $backupDirectory" Green
+        if ($backupFiles.Count -gt 0) {
+            $script:LastBackupDirectory = $backupDirectory
+            Write-Log "Verified previous installation files backed up to: $backupDirectory" Green
+            Apply-BackupRetention $backupDirectory
+        }
+        else {
+            Remove-Item -LiteralPath $backupDirectory -Recurse -Force -ErrorAction SilentlyContinue
+        }
     }
     return $true
+}
+
+function Get-RecognizedBackups {
+    $backupRoot = [string]$script:Config.BackupDirectory
+    if (-not (Test-Path -LiteralPath $backupRoot -PathType Container)) { return @() }
+    $items = @()
+    foreach ($directory in (Get-ChildItem -LiteralPath $backupRoot -Directory -Force)) {
+        if (($directory.Attributes -band [IO.FileAttributes]::ReparsePoint) -ne 0) { continue }
+        $metadataPath = Join-Path $directory.FullName 'aiu-backup.json'
+        if (-not (Test-Path -LiteralPath $metadataPath -PathType Leaf)) { continue }
+        try {
+            $metadata = Get-Content -LiteralPath $metadataPath -Raw -Encoding UTF8 | ConvertFrom-Json
+            if ($metadata.Version -ne 1 -or -not $metadata.Complete -or -not $metadata.InstallationDirectory -or -not $metadata.Files) { continue }
+            $expectedHashes = ConvertTo-Hashtable $metadata.Hashes
+            $expectedFiles = @($metadata.Files)
+            $actualManifest = Get-FileManifest $directory.FullName
+            [void]$actualManifest.Remove('aiu-backup.json')
+            if ($expectedFiles.Count -ne $actualManifest.Count) { continue }
+            $valid = $true
+            foreach ($relativeValue in $expectedFiles) {
+                $relative = [string]$relativeValue
+                if (-not $actualManifest.ContainsKey($relative) -or
+                    -not $expectedHashes.ContainsKey($relative) -or
+                    $actualManifest[$relative] -ne [string]$expectedHashes[$relative]) {
+                    $valid = $false
+                    break
+                }
+            }
+            if (-not $valid) {
+                Write-Log "Backup files changed or contain unknown items; retaining as unclassified: $($directory.FullName)" Yellow
+                continue
+            }
+            $items += [pscustomobject]@{
+                Directory = $directory.FullName
+                Metadata = $metadata
+                Size = Get-DirectorySize $directory.FullName
+            }
+        }
+        catch { Write-Log "Ignoring backup with unreadable metadata: $($directory.FullName)" Yellow }
+    }
+    return @($items | Sort-Object { $_.Metadata.CreatedUtc } -Descending)
+}
+
+function Invoke-BackupManager {
+    while ($true) {
+        $backups = @(Get-RecognizedBackups)
+        if ($backups.Count -eq 0) {
+            Write-Log "No AIU-managed backups were found in '$($script:Config.BackupDirectory)'." Yellow
+            return
+        }
+        Write-Host ''
+        Write-Host 'AIU backups:' -ForegroundColor Cyan
+        for ($index = 0; $index -lt $backups.Count; $index++) {
+            $backup = $backups[$index]
+            Write-Host ("  [{0}] {1} | {2} | {3:N1} MiB | {4}" -f
+                ($index + 1), $backup.Metadata.SourceRevision, $backup.Metadata.CreatedUtc,
+                ($backup.Size / 1MB), $backup.Metadata.InstallationDirectory)
+        }
+        Write-Host '[R]estore  [D]elete  [Q]uit'
+        switch ((Read-Host 'Choose an action').Trim().ToLowerInvariant()) {
+            'r' {
+                $choice = Read-Host 'Backup number to restore'
+                $selectedIndex = 0
+                if (-not [int]::TryParse($choice, [ref]$selectedIndex) -or $selectedIndex -lt 1 -or $selectedIndex -gt $backups.Count) {
+                    Write-Log 'Invalid backup selection.' Yellow
+                    continue
+                }
+                Restore-ManagedBackup $backups[$selectedIndex - 1]
+            }
+            'd' {
+                $choice = Read-Host 'Backup number to delete'
+                $selectedIndex = 0
+                if (-not [int]::TryParse($choice, [ref]$selectedIndex) -or $selectedIndex -lt 1 -or $selectedIndex -gt $backups.Count) {
+                    Write-Log 'Invalid backup selection.' Yellow
+                    continue
+                }
+                $selected = $backups[$selectedIndex - 1]
+                if (Confirm-Action "Permanently delete backup '$($selected.Directory)'?" $false) {
+                    Remove-Item -LiteralPath $selected.Directory -Recurse -Force
+                    Write-Log "Deleted backup: $($selected.Directory)" Green
+                }
+            }
+            'q' { return }
+            default { Write-Log 'Choose R, D, or Q.' Yellow }
+        }
+    }
+}
+
+function Restore-ManagedBackup {
+    param($Backup)
+
+    $metadata = $Backup.Metadata
+    $hashes = ConvertTo-Hashtable $metadata.Hashes
+    $installDirectory = [IO.Path]::GetFullPath([string]$metadata.InstallationDirectory)
+    Assert-SafeInstallDirectory $installDirectory
+    if (-not (Confirm-Action "Restore revision $($metadata.SourceRevision) to '$installDirectory'? The current installation will be backed up first." $false)) { return }
+
+    $managedFilesToRestore = New-Object 'System.Collections.Generic.List[string]'
+    foreach ($relativeValue in @($metadata.ManagedFiles)) {
+        $relative = [string]$relativeValue
+        if ([string]::IsNullOrWhiteSpace($relative) -or [IO.Path]::IsPathRooted($relative) -or
+            $relative.Split([char[]]@('\', '/')) -contains '..') {
+            Stop-WithError "Backup metadata contains an unsafe managed-file path: $relative"
+        }
+        $managedFilesToRestore.Add($relative)
+    }
+
+    $stageDirectory = Join-Path $script:Config.TemporaryDirectory ("restore-" + [Guid]::NewGuid().ToString('N'))
+    New-Item -ItemType Directory -Path $stageDirectory -Force | Out-Null
+    $temporaryMarker = "$stageDirectory.aiu-temp.json"
+    @{ ManagedBy = 'AsepriteMasterUpdater'; Type = 'backup-restore'; Complete = $false; Files = @(); Hashes = @{} } |
+        ConvertTo-Json |
+        Set-Content -LiteralPath $temporaryMarker -Encoding UTF8
+    try {
+        foreach ($relativeValue in @($metadata.Files)) {
+            $relative = [string]$relativeValue
+            if ([string]::IsNullOrWhiteSpace($relative) -or [IO.Path]::IsPathRooted($relative) -or
+                $relative.Split([char[]]@('\', '/')) -contains '..') {
+                Stop-WithError "Backup metadata contains an unsafe file path: $relative"
+            }
+            $source = [IO.Path]::GetFullPath((Join-Path $Backup.Directory $relative))
+            if (-not $source.StartsWith((Get-NormalizedDirectoryPath $Backup.Directory) + '\', [StringComparison]::OrdinalIgnoreCase)) {
+                Stop-WithError "Backup path escapes its directory: $relative"
+            }
+            if (-not (Test-Path -LiteralPath $source -PathType Leaf)) {
+                Stop-WithError "Backup is incomplete; required file is missing: $source"
+            }
+            $expectedHash = [string]$hashes[$relative]
+            $actualHash = (Get-FileHash -LiteralPath $source -Algorithm SHA256).Hash.ToLowerInvariant()
+            if (-not $expectedHash -or $actualHash -ne $expectedHash.ToLowerInvariant()) {
+                Stop-WithError "Backup verification failed for '$relative'."
+            }
+            $destination = Join-Path $stageDirectory $relative
+            New-Item -ItemType Directory -Path (Split-Path -Parent $destination) -Force | Out-Null
+            Copy-Item -LiteralPath $source -Destination $destination -Force
+        }
+        if (-not (Test-AsepriteInstallation $stageDirectory)) {
+            Stop-WithError 'The selected backup does not contain a valid Aseprite executable and recognizable data directory.'
+        }
+        $restoreManifest = Get-FileManifest $stageDirectory
+        @{
+            ManagedBy = 'AsepriteMasterUpdater'
+            Type = 'backup-restore'
+            Complete = $true
+            Files = @($restoreManifest.Keys)
+            Hashes = $restoreManifest
+        } | ConvertTo-Json -Depth 8 | Set-Content -LiteralPath $temporaryMarker -Encoding UTF8
+        [void](Install-StagedBuild $stageDirectory $installDirectory ([string]$metadata.SourceRevision))
+        if (-not (Test-AsepriteInstallation $installDirectory)) {
+            Stop-WithError 'The restored files failed installation validation.'
+        }
+        Save-InstallManifest $installDirectory @($managedFilesToRestore.ToArray())
+        Write-Log "Restored Aseprite revision $($metadata.SourceRevision) to $installDirectory" Green
+    }
+    finally {
+        Remove-Item -LiteralPath $stageDirectory -Recurse -Force -ErrorAction SilentlyContinue
+        Remove-Item -LiteralPath $temporaryMarker -Force -ErrorAction SilentlyContinue
+    }
 }
 
 function Create-Shortcut {
@@ -1055,22 +2461,77 @@ function Create-Shortcut {
 }
 
 function Offer-Shortcuts {
-    param([string]$Executable)
-    if (Confirm-Action 'Create a Desktop shortcut?' $true) {
+    param([string]$Executable, [string]$Channel = 'main')
+    $shortcutName = switch ($Channel) {
+        'beta' { 'Aseprite - Beta.lnk' }
+        'stable' { 'Aseprite - Stable.lnk' }
+        default { 'Aseprite.lnk' }
+    }
+    if ($null -eq $script:Config.DesktopShortcut) {
+        $script:Config.DesktopShortcut = Confirm-Action 'Create a Desktop shortcut?' $true
+    }
+    $desktopChoice = [bool]$script:Config.DesktopShortcut
+    if ($desktopChoice) {
         $desktop = [Environment]::GetFolderPath('Desktop')
-        Create-Shortcut (Join-Path $desktop 'Aseprite.lnk') $Executable
+        Create-Shortcut (Join-Path $desktop $shortcutName) $Executable
         Write-Log 'Desktop shortcut created.' Green
     }
-    if (Confirm-Action 'Create a Start Menu shortcut?' $true) {
+    if ($null -eq $script:Config.StartMenuShortcut) {
+        $script:Config.StartMenuShortcut = Confirm-Action 'Create a Start Menu shortcut?' $true
+    }
+    $startMenuChoice = [bool]$script:Config.StartMenuShortcut
+    if ($startMenuChoice) {
         $startMenu = Join-Path $env:APPDATA 'Microsoft\Windows\Start Menu\Programs'
-        Create-Shortcut (Join-Path $startMenu 'Aseprite.lnk') $Executable
+        if (-not (Test-Path -LiteralPath $startMenu -PathType Container)) {
+            New-Item -ItemType Directory -Path $startMenu -Force | Out-Null
+        }
+        Create-Shortcut (Join-Path $startMenu $shortcutName) $Executable
         Write-Log 'Start Menu shortcut created.' Green
     }
+    Save-Config
 }
 
 function Main {
     New-Item -ItemType Directory -Path $script:StateRoot -Force | Out-Null
     $script:State = Read-State
+    if ($ResetConfig) {
+        $script:Config = Get-DefaultConfig
+        $script:State.Remove('SourceDir')
+        $script:State.Remove('InstallDir')
+        Save-State
+        Save-Config
+        Write-Host 'Preferences reset. Installations, backups, dependency caches, and build files were retained.' -ForegroundColor Green
+    }
+    else {
+        $script:Config = Read-Config
+    }
+    if (Test-Path -LiteralPath $script:Config.LogDirectory -PathType Leaf) {
+        Write-Log "Configured log path is a file, not a directory: $($script:Config.LogDirectory)" Yellow
+        $replacement = Select-Folder 'Select an existing log directory.' ([Environment]::GetFolderPath('MyDocuments'))
+        if (-not $replacement) { Stop-WithError 'No valid log directory was selected.' }
+        $script:Config.LogDirectory = [IO.Path]::GetFullPath($replacement)
+        Save-Config
+    }
+    elseif (-not (Test-Path -LiteralPath $script:Config.LogDirectory -PathType Container)) {
+        if (Confirm-Action "Create missing log directory '$($script:Config.LogDirectory)'?" $true) {
+            New-Item -ItemType Directory -Path $script:Config.LogDirectory -Force | Out-Null
+        }
+        else {
+            $replacement = Select-Folder 'Select an existing log directory.' ([Environment]::GetFolderPath('MyDocuments'))
+            if (-not $replacement) { Stop-WithError 'No log directory was selected.' }
+            $script:Config.LogDirectory = [IO.Path]::GetFullPath($replacement)
+            Save-Config
+        }
+    }
+    Set-ConfiguredLogDirectory
+    if ($Configure) {
+        Configure-Directories
+        return
+    }
+    if ($ManageBackups) {
+        Invoke-BackupManager
+        return
+    }
 
     Write-Host ''
     Write-Host 'Aseprite Master Updater' -ForegroundColor Cyan
@@ -1081,10 +2542,10 @@ function Main {
     if ([Environment]::OSVersion.Version.Build -lt 22000) {
         Write-Log 'Aseprite currently documents Windows 11 as its supported Windows build platform. This computer appears to be running Windows 10; the build may not be supported.' Yellow
     }
-    if (-not $script:State.Branch) { $script:State.Branch = 'main' }
+    if (-not $script:State.Branch) { $script:State.Branch = $script:Config.PreferredChannel }
     if (-not $script:State.SourceDir) { $script:State.SourceDir = '' }
 
-    $savedBranch = [string]$script:State.Branch
+    $savedBranch = [string]$script:Config.PreferredChannel
     Write-Host 'Choose source track: [1] main (development)  [2] beta  [3] stable release'
     $choice = Read-Host "Press Enter to keep '$savedBranch', or type 1, 2, or 3"
     switch ($choice.Trim()) {
@@ -1095,28 +2556,71 @@ function Main {
         default { Stop-WithError 'Invalid branch selection.' }
     }
     if ($branch -notin @('main', 'beta', 'stable')) { $branch = 'main' }
+    $script:Config.PreferredChannel = $branch
+    $script:Channel = $branch
+
+    $script:SourceDir = Select-SourceDirectory
+    $script:SourceDir = [IO.Path]::GetFullPath($script:SourceDir)
+    $script:Config.SourceDirectory = $script:SourceDir
+    $script:InstallDir = Select-InstallDirectory
+    Assert-SafeInstallDirectory $script:InstallDir
+    $script:Config.InstallationDirectory = $script:InstallDir
+    $script:Config.Installations[$branch] = $script:InstallDir
+    Save-Config
+    Write-Host ''
+    Write-Host 'Configuration summary' -ForegroundColor Cyan
+    Write-Host "  Channel:       $branch"
+    Write-Host "  Source:        $script:SourceDir"
+    Write-Host "  Installation:  $script:InstallDir"
+    Write-Host "  Build:         $(Get-BuildCacheDirectory)"
+    Write-Host "  Dependencies:  $($script:Config.DependencyCacheDirectory)"
+    Write-Host "  Backups:       $($script:Config.BackupDirectory)"
+    if (-not (Confirm-Action 'Continue with these settings?' $true)) { Stop-WithError 'Operation cancelled before dependencies or build files were changed.' }
 
     Write-Stage '2/9' 'Locate or install Git for Windows'
     Ensure-Git
 
-    Write-Stage '3/9' 'Locate Aseprite source repository'
-    $script:SourceDir = Select-SourceDirectory
-    $script:SourceDir = [IO.Path]::GetFullPath($script:SourceDir)
+    Write-Stage '3/9' 'Verify and update Aseprite source repository'
     $commit = Ensure-SourceRepository $branch
     Write-Log "Source revision: $commit" Green
 
-    $script:InstallDir = [string]$script:State.InstallDir
-    $stageDirectory = Join-Path $script:StateRoot ("staging\" + $commit.Substring(0, [Math]::Min(12, $commit.Length)))
-    if ($script:InstallDir -and (Test-InstalledBuildMatchesStage $stageDirectory $script:InstallDir)) {
+    $stageDirectory = Join-Path $script:Config.TemporaryDirectory ("staging\" + $commit.Substring(0, [Math]::Min(12, $commit.Length)))
+    if (-not $Clean -and $script:InstallDir -and (Test-InstalledBuildMatchesStage $stageDirectory $script:InstallDir $commit)) {
         $script:State.Branch = $branch
         $script:State.SourceDir = $script:SourceDir
         $script:State.LastBuiltCommit = $commit
         Save-State
-        Write-Log 'Aseprite and its source-matched build dependencies are already up to date.' Green
-        Offer-BackupCleanup
+        Save-Config
+        Write-Log 'Installed Aseprite files match the verified staging for this source revision; no rebuild or dependency download is needed.' Green
+        Report-UnclassifiedFiles
+        Write-FinalSummary $branch $commit $script:InstallDir
         return
     }
     Write-Log 'Aseprite needs to be built or the installed files do not match the current source.' Cyan
+
+    foreach ($setting in @(
+        @{ Key = 'DependencyCacheDirectory'; Label = 'dependency cache' },
+        @{ Key = 'TemporaryDirectory'; Label = 'temporary files' },
+        @{ Key = 'BackupDirectory'; Label = 'backups' }
+    )) {
+        $directory = [string]$script:Config[$setting.Key]
+        if (-not (Test-Path -LiteralPath $directory -PathType Container)) {
+            if (Test-Path -LiteralPath $directory -PathType Leaf) {
+                Stop-WithError "A required updater directory path is occupied by a file: $directory"
+            }
+            if (Confirm-Action "Create required updater $($setting.Label) directory '$directory'?" $true) {
+                New-Item -ItemType Directory -Path $directory -Force | Out-Null
+            }
+            else {
+                $replacement = Select-Folder ("Select an existing " + $setting.Label + ' directory.') ([Environment]::GetFolderPath('MyDocuments'))
+                if (-not $replacement) { Stop-WithError "No valid $($setting.Label) directory was selected." }
+                $script:Config[$setting.Key] = [IO.Path]::GetFullPath($replacement)
+            }
+        }
+    }
+    Save-Config
+    Clean-AbandonedTemporaryRuns
+    Invoke-DiskSpacePreflight (Get-BuildCacheDirectory) $script:InstallDir
 
     Write-Stage '4/9' 'Check Visual Studio and Windows SDK'
     $visualStudio = Ensure-VisualStudio
@@ -1141,13 +2645,8 @@ function Main {
 
     Write-Stage '7/9' 'Configure and build Aseprite'
     $buildDirectory = Get-BuildCacheDirectory
-    if ($Clean -and (Test-Path -LiteralPath $buildDirectory)) {
-        Write-Log "--clean requested: removing only the updater build cache: $buildDirectory" Yellow
-        Remove-Item -LiteralPath $buildDirectory -Recurse -Force
-    }
-    New-Item -ItemType Directory -Path $buildDirectory -Force | Out-Null
-    Validate-BuildCache $buildDirectory
-    New-Item -ItemType Directory -Path $buildDirectory -Force | Out-Null
+    Initialize-BuildDirectory $buildDirectory -Clean:$Clean
+    Validate-BuildCache $buildDirectory $cmake $ninja $skia.Root $skia.LibraryDir
 
     $cmakeArguments = @(
         '-S', $script:SourceDir,
@@ -1168,21 +2667,37 @@ function Main {
     }
 
     Write-Stage '8/9' 'Stage, verify, back up, and install'
-    if (Test-Path -LiteralPath $stageDirectory) { Remove-Item -LiteralPath $stageDirectory -Recurse -Force }
+    $stageMarker = "$stageDirectory.aiu-stage.json"
+    if (Test-Path -LiteralPath $stageDirectory -PathType Container) {
+        if (-not (Test-Path -LiteralPath $stageMarker -PathType Leaf)) {
+            Stop-WithError "Refusing to replace unclassified staging files: $stageDirectory"
+        }
+        $existingStageManifest = Get-ValidatedStageManifest $stageDirectory $commit
+        if (-not $existingStageManifest) {
+            Stop-WithError "Refusing to remove changed or unclassified staging files: $stageDirectory"
+        }
+        Remove-Item -LiteralPath $stageDirectory -Recurse -Force
+        Remove-Item -LiteralPath $stageMarker -Force
+    }
     New-Item -ItemType Directory -Path $stageDirectory -Force | Out-Null
     Copy-Item -Path (Join-Path $buildDirectory 'bin\*') -Destination $stageDirectory -Recurse -Force
 
+    if (-not (Test-AsepriteInstallation $stageDirectory)) {
+        Stop-WithError 'The build output does not contain a valid Aseprite executable and recognizable data directory.'
+    }
+    $stageManifest = Get-FileManifest $stageDirectory
+    @{
+        ManagedBy = 'AsepriteMasterUpdater'
+        SourceRevision = $commit
+        Files = @($stageManifest.Keys)
+        Hashes = $stageManifest
+    } | ConvertTo-Json -Depth 8 | Set-Content -LiteralPath $stageMarker -Encoding UTF8
     $builtHash = (Get-FileHash -LiteralPath $builtExecutable -Algorithm SHA256).Hash.ToLowerInvariant()
     $stagedExecutable = Join-Path $stageDirectory 'aseprite.exe'
     $stagedHash = (Get-FileHash -LiteralPath $stagedExecutable -Algorithm SHA256).Hash.ToLowerInvariant()
     if ($builtHash -ne $stagedHash) { Stop-WithError 'Staged executable SHA-256 does not match the freshly built executable.' }
 
-    $script:InstallDir = Select-InstallDirectory
-    if ($script:InstallDir.TrimEnd('\').Equals($script:SourceDir.TrimEnd('\'), [StringComparison]::OrdinalIgnoreCase) -or
-        $script:InstallDir.StartsWith($script:SourceDir.TrimEnd('\') + '\', [StringComparison]::OrdinalIgnoreCase)) {
-        Stop-WithError 'The installation folder must not be inside the Aseprite source repository.'
-    }
-    $didInstall = Install-StagedBuild $stageDirectory $script:InstallDir
+    $didInstall = Install-StagedBuild $stageDirectory $script:InstallDir $commit
 
     Write-Stage '9/9' 'Save settings and finish'
     $script:State.Branch = $branch
@@ -1192,13 +2707,22 @@ function Main {
     $script:State.LastSkiaTag = $skia.Tag
     $script:State.LastBuiltUtc = (Get-Date).ToUniversalTime().ToString('o')
     Save-State
+    $script:Config.InstallationDirectory = $script:InstallDir
+    $script:Config.Installations[$branch] = $script:InstallDir
+    Save-Config
 
     $installedExecutable = Join-Path $script:InstallDir 'aseprite.exe'
     if (-not (Test-Path -LiteralPath $installedExecutable -PathType Leaf)) {
         Stop-WithError 'The installation step finished, but the installed aseprite.exe is missing.'
     }
+    if (-not (Test-AsepriteInstallation $script:InstallDir)) {
+        Stop-WithError 'The installed folder failed validation; it must contain aseprite.exe and recognizable Aseprite data.'
+    }
 
-    Offer-Shortcuts $installedExecutable
+    Offer-Shortcuts $installedExecutable $branch
+    Offer-DependencyCleanup
+    Report-UnclassifiedFiles
+    Write-FinalSummary $branch $commit $script:InstallDir
 
     Write-Host ''
     if ($didInstall) { Write-Log 'Aseprite was installed/updated successfully.' Green }
@@ -1210,6 +2734,11 @@ function Main {
 }
 
 try {
+    $script:Mutex = New-Object -TypeName System.Threading.Mutex -ArgumentList @($false, 'Local\AsepriteMasterUpdater')
+    $script:MutexHeld = $script:Mutex.WaitOne(0)
+    if (-not $script:MutexHeld) {
+        Stop-WithError 'Another Aseprite Installer Updater process is already running.'
+    }
     Main
 }
 catch {
@@ -1218,6 +2747,10 @@ catch {
     Write-Host 'The updater stopped. No running Aseprite process was force-terminated.' -ForegroundColor Yellow
 }
 finally {
+    if ($script:MutexHeld -and $script:Mutex) {
+        try { $script:Mutex.ReleaseMutex() } catch { }
+    }
+    if ($script:Mutex) { $script:Mutex.Dispose() }
     Write-Host ''
     Write-Host "Log file: $script:LogFile" -ForegroundColor DarkGray
 }
