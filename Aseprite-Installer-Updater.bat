@@ -1184,12 +1184,11 @@ function Find-DependencyCandidates {
     )
 
     $found = @{}
+    $dependencyCachePath = Get-NormalizedDirectoryPath ([string]$script:Config.DependencyCacheDirectory)
     foreach ($directory in $Directories) {
-        if (Test-DirectoryIsDescendant $directory ([string]$script:Config.DependencyCacheDirectory) -or
-            (Get-NormalizedDirectoryPath $directory).Equals(
-                (Get-NormalizedDirectoryPath ([string]$script:Config.DependencyCacheDirectory)),
-                [StringComparison]::OrdinalIgnoreCase
-            )) { continue }
+        $directoryPath = Get-NormalizedDirectoryPath $directory
+        if ($directoryPath -ieq $dependencyCachePath) { continue }
+        if (Test-DirectoryIsDescendant $directory $dependencyCachePath) { continue }
         foreach ($component in $Components) {
             $candidate = $null
             switch ($component) {
