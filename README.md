@@ -20,6 +20,8 @@ AIU uses Windows PowerShell 5.1 included with supported Windows installations; P
 
 AIU checks configured directory overlap before work begins. Recursive cleanup is limited to verified AIU staging, backup, cache, and build contents; changed or unclassified files are retained, and an older build folder without a verifiable ownership inventory may require choosing a new empty build folder.
 
+Dependency discovery revalidates saved paths and AIU cache contents, then searches `PATH` and selected local folders before offering a broader drive scan or verified download for only missing components. The default download cache is `AIU-Dependencies` beside the `.bat` file. External CMake, Ninja, and Skia installations are used in place and are never copied, marked as AIU-owned, or removed by dependency cleanup. Outdated components can be updated into a separate AIU-managed cache by default; in-place updates require a verified AIU ownership record. Version checks do not by themselves prove an external binary's publisher or origin.
+
 The code is free-to-use for personal use only, modification is not permitted.
 I am open to suggestions and will fix bugs (can't promise a regular schedule though). Windows may show a warning prompt stating that the publisher could not be verified. If you are not sure on whether to run the .bat file, please verify the code (your PC definitely comes before a two-click master-updater!). 
 

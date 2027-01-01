@@ -44,6 +44,7 @@ $script:StateRoot = Join-Path $env:LOCALAPPDATA 'AsepriteMasterUpdater'
 $script:StateFile = Join-Path $script:StateRoot 'state.json'
 $script:ConfigFile = Join-Path $script:StateRoot 'config.json'
 $script:LogFile = Join-Path $script:StateRoot 'updater.log'
+$script:BatDirectory = if ($BatPath) { Split-Path -Parent ([IO.Path]::GetFullPath($BatPath)) } else { (Get-Location).Path }
 $script:Config = @{}
 $script:GitPath = $null
 $script:SourceDir = $null
@@ -192,7 +193,8 @@ function Get-DefaultConfig {
         Installations = @{ main = ''; beta = ''; stable = '' }
         SourceDirectory = ''
         BuildDirectory = ''
-        DependencyCacheDirectory = (Join-Path $script:StateRoot 'dependencies')
+        DependencyCacheDirectory = (Join-Path $script:BatDirectory 'AIU-Dependencies')
+        DependencyDiscoveries = @{}
         TemporaryDirectory = (Join-Path $script:StateRoot 'temporary')
         BackupDirectory = (Join-Path $script:StateRoot 'backups')
         LogDirectory = (Join-Path $script:StateRoot 'logs')
@@ -232,6 +234,9 @@ function Read-Config {
     if (-not ($config.Installations -is [System.Collections.IDictionary])) {
         $config.Installations = @{ main = ''; beta = ''; stable = '' }
     }
+    if (-not ($config.DependencyDiscoveries -is [System.Collections.IDictionary])) {
+        $config.DependencyDiscoveries = @{}
+    }
     foreach ($channel in @('main', 'beta', 'stable')) {
         if (-not $config.Installations.Contains($channel)) { $config.Installations[$channel] = '' }
     }
@@ -264,7 +269,7 @@ function Configure-Directories {
         @{ Key = 'SourceDirectory'; Label = 'Aseprite source repository'; Default = '' },
         @{ Key = 'InstallationDirectory'; Label = 'Aseprite installation'; Default = '' },
         @{ Key = 'BuildDirectory'; Label = 'Build intermediates'; Default = '' },
-        @{ Key = 'DependencyCacheDirectory'; Label = 'Dependency cache'; Default = (Join-Path $script:StateRoot 'dependencies') },
+        @{ Key = 'DependencyCacheDirectory'; Label = 'Dependency cache'; Default = (Join-Path $script:BatDirectory 'AIU-Dependencies') },
         @{ Key = 'TemporaryDirectory'; Label = 'Temporary files'; Default = (Join-Path $script:StateRoot 'temporary') },
         @{ Key = 'BackupDirectory'; Label = 'Installation backups'; Default = (Join-Path $script:StateRoot 'backups') },
         @{ Key = 'LogDirectory'; Label = 'Logs'; Default = (Join-Path $script:StateRoot 'logs') }
@@ -787,7 +792,869 @@ function Complete-CacheOwnershipMarker {
     Write-CacheOwnershipMarker $Directory $Component $Version -Finalize
 }
 
+function Get-CMakeMinimumVersion {
+    $minimumVersion = [version]'0.0'
+    $cmakeLists = Join-Path $script:SourceDir 'CMakeLists.txt'
+    if (Test-Path -LiteralPath $cmakeLists -PathType Leaf) {
+        $sourceText = Get-Content -LiteralPath $cmakeLists -Raw -ErrorAction Stop
+        if ($sourceText -match 'cmake_minimum_required\s*\(\s*VERSION\s+([0-9]+(?:\.[0-9]+){1,2})') {
+            $minimumVersion = [version]$Matches[1]
+        }
+    }
+    return $minimumVersion
+}
+
+function Get-DependencyPathCandidate {
+    param([string]$Component, [string]$Path)
+
+    if ([string]::IsNullOrWhiteSpace($Path)) { return $null }
+    $fullPath = [IO.Path]::GetFullPath($Path.Trim().Trim('"'))
+    if (Test-Path -LiteralPath $fullPath -PathType Leaf) {
+        $expectedName = if ($Component -eq 'CMake') { 'cmake.exe' } elseif ($Component -eq 'Ninja') { 'ninja.exe' } else { return $null }
+        if ([IO.Path]::GetFileName($fullPath) -ine $expectedName) { return $null }
+        return $fullPath
+    }
+    if (-not (Test-Path -LiteralPath $fullPath -PathType Container)) { return $null }
+    switch ($Component) {
+        'CMake' {
+            $direct = Join-Path $fullPath 'cmake.exe'
+            $bin = Join-Path $fullPath 'bin\cmake.exe'
+            if (Test-Path -LiteralPath $direct -PathType Leaf) { return $direct }
+            if (Test-Path -LiteralPath $bin -PathType Leaf) { return $bin }
+        }
+        'Ninja' {
+            $direct = Join-Path $fullPath 'ninja.exe'
+            $bin = Join-Path $fullPath 'bin\ninja.exe'
+            if (Test-Path -LiteralPath $direct -PathType Leaf) { return $direct }
+            if (Test-Path -LiteralPath $bin -PathType Leaf) { return $bin }
+        }
+        'Skia' { return $fullPath }
+    }
+    return $null
+}
+
+function Test-CMakeCandidate {
+    param([string]$Path, [version]$MinimumVersion)
+
+    $exe = Get-DependencyPathCandidate 'CMake' $Path
+    if (-not $exe) { return $null }
+    try {
+        $output = & $exe --version 2>$null
+        $exitCode = $LASTEXITCODE
+        if ($exitCode -ne 0 -or ($output -join "`n") -notmatch 'cmake version ([0-9]+(?:\.[0-9]+){1,2})') { return $null }
+        $version = [version]$Matches[1]
+        $binDirectory = Split-Path -Parent $exe
+        $installationRoot = if ((Split-Path -Leaf $binDirectory) -ieq 'bin') {
+            Split-Path -Parent $binDirectory
+        }
+        else { $binDirectory }
+        $shareDirectory = Join-Path $installationRoot 'share'
+        $modules = @(Get-ChildItem -LiteralPath $shareDirectory -Directory -Filter 'cmake-*' -ErrorAction Stop)
+        if ($modules.Count -eq 0) { return $null }
+        return [pscustomobject]@{
+            Component = 'CMake'
+            Path = [IO.Path]::GetFullPath($exe)
+            Root = [IO.Path]::GetFullPath($installationRoot)
+            Version = [string]$version
+            Compatible = ($version -ge $MinimumVersion)
+            TrustLevel = if ($version -ge $MinimumVersion) {
+                'Version-Compatible (Unverified Origin)'
+            }
+            else { 'Version-Incompatible (Unverified Origin)' }
+            RequiresConfirmation = $false
+            Cache = $false
+        }
+    }
+    catch { return $null }
+}
+
+function Test-NinjaCandidate {
+    param([string]$Path)
+
+    $exe = Get-DependencyPathCandidate 'Ninja' $Path
+    if (-not $exe) { return $null }
+    try {
+        $output = & $exe --version 2>$null
+        $exitCode = $LASTEXITCODE
+        $versionText = ($output -join '').Trim()
+        if ($exitCode -ne 0 -or $versionText -notmatch '^[0-9]+(?:\.[0-9]+)*$') { return $null }
+        return [pscustomobject]@{
+            Component = 'Ninja'
+            Path = [IO.Path]::GetFullPath($exe)
+            Root = Split-Path -Parent $exe
+            Version = $versionText
+            TrustLevel = 'Version-Compatible (Unverified Origin)'
+            Compatible = $true
+            RequiresConfirmation = $false
+            Cache = $false
+        }
+    }
+    catch { return $null }
+}
+
+function Test-SkiaCandidate {
+    param([string]$Path, [string]$ExpectedTag, [string]$ExpectedDigest)
+
+    $root = Get-DependencyPathCandidate 'Skia' $Path
+    if (-not $root -or -not (Test-Path -LiteralPath (Join-Path $root 'include') -PathType Container) -or
+        -not (Test-Path -LiteralPath (Join-Path $root 'include\core\SkCanvas.h') -PathType Leaf) -or
+        -not (Test-Path -LiteralPath (Join-Path $root 'out\Release-x64\skia.lib') -PathType Leaf)) {
+        return $null
+    }
+    $tagMatches = $false
+    $foundTag = $null
+    $cacheMarkerPath = Join-Path $root '.aiu-cache.json'
+    $cacheManifestVerified = $false
+    if (Test-Path -LiteralPath $cacheMarkerPath -PathType Leaf) {
+        try {
+            $cacheMarker = Get-Content -LiteralPath $cacheMarkerPath -Raw -ErrorAction Stop | ConvertFrom-Json
+            if ($cacheMarker.ManagedBy -eq 'AsepriteMasterUpdater' -and
+                $cacheMarker.Component -eq 'Skia' -and [string]$cacheMarker.Version -eq $ExpectedTag) {
+                $cacheManifestVerified = Test-VerifiedCacheDirectory $root 'Skia' $ExpectedTag
+                $tagMatches = $cacheManifestVerified
+                if ($tagMatches) { $foundTag = [string]$cacheMarker.Version }
+            }
+        }
+        catch { }
+    }
+    foreach ($tagFile in @('skia-tag.txt', 'tag.txt')) {
+        if ($tagMatches) { break }
+        $candidateTagFile = Join-Path $root $tagFile
+        if (Test-Path -LiteralPath $candidateTagFile -PathType Leaf) {
+            try {
+                if ((Get-Content -LiteralPath $candidateTagFile -Raw -ErrorAction Stop).Trim() -eq $ExpectedTag) {
+                    $tagMatches = $true
+                    $foundTag = $ExpectedTag
+                    break
+                }
+            }
+            catch { }
+        }
+    }
+    $archiveVerified = $false
+    if ($ExpectedDigest -and $cacheManifestVerified) {
+        foreach ($archive in (Get-ChildItem -LiteralPath $root -File -Filter '*.zip' -ErrorAction SilentlyContinue)) {
+            try {
+                if ((Get-FileHash -LiteralPath $archive.FullName -Algorithm SHA256).Hash.ToLowerInvariant() -eq $ExpectedDigest) {
+                    $archiveVerified = $true
+                    break
+                }
+            }
+            catch { }
+        }
+    }
+    $needsConfirmation = -not ($tagMatches -and ($archiveVerified -or $cacheManifestVerified))
+    return [pscustomobject]@{
+        Component = 'Skia'
+        Path = [IO.Path]::GetFullPath($root)
+        Root = [IO.Path]::GetFullPath($root)
+        Version = if ($foundTag) { $foundTag } else { 'unknown' }
+        ExpectedTag = $ExpectedTag
+        Compatible = $tagMatches
+        TrustLevel = if ($archiveVerified) {
+            'Cryptographically Verified'
+        }
+        elseif ($tagMatches) {
+            'Version-Compatible (Unverified Origin)'
+        }
+        else { 'Version-Incompatible (Unverified Origin)' }
+        RequiresConfirmation = $needsConfirmation
+        Cache = $false
+        TagMatches = $tagMatches
+        ArchiveVerified = $archiveVerified
+    }
+}
+
+function Get-DependencySearchDirectories {
+    param(
+        [string[]]$Roots,
+        [int]$MaximumDepth = -1,
+        [switch]$FullDriveSearch,
+        [string]$SearchingFor = 'dependencies'
+    )
+
+    $visited = @{}
+    $stack = New-Object 'System.Collections.Generic.Stack[object]'
+    $lastSkipLog = [DateTime]::MinValue
+    $skippedFolderCount = 0
+    foreach ($root in @($Roots | Where-Object { -not [string]::IsNullOrWhiteSpace($_) })) {
+        try {
+            $fullRoot = [IO.Path]::GetFullPath($root.Trim().Trim('"'))
+            if (Test-Path -LiteralPath $fullRoot -PathType Container) {
+                $stack.Push([pscustomobject]@{ Path = $fullRoot; Depth = 0 })
+            }
+        }
+        catch { Write-Log "Skipping invalid dependency search root '$root': $($_.Exception.Message)" Yellow }
+    }
+    $lastProgress = [DateTime]::MinValue
+    $excludedNames = @('.git', 'node_modules', '$Recycle.Bin', 'System Volume Information', 'Windows')
+    while ($stack.Count -gt 0) {
+        $entry = $stack.Pop()
+        $canonical = Get-NormalizedDirectoryPath $entry.Path
+        if ($visited.ContainsKey($canonical)) { continue }
+        $visited[$canonical] = $true
+        try {
+            $directoryItem = Get-Item -LiteralPath $canonical -Force -ErrorAction Stop
+            if (-not $directoryItem.PSIsContainer -or
+                ($directoryItem.Attributes -band [IO.FileAttributes]::ReparsePoint) -ne 0) { continue }
+        }
+        catch {
+            $now = Get-Date
+            $skippedFolderCount++
+            if ($now - $lastSkipLog -gt [TimeSpan]::FromSeconds(2)) {
+                Write-Log "Skipping inaccessible dependency search folder '$canonical': $($_.Exception.Message)" Yellow
+                $lastSkipLog = $now
+            }
+            continue
+        }
+        $now = Get-Date
+        if ($now - $lastProgress -gt [TimeSpan]::FromSeconds(1)) {
+            Write-Host ("Searching {0} for {1}: {2}" -f
+                $(if ($FullDriveSearch) { [IO.Path]::GetPathRoot($canonical) } else { 'local folders' }),
+                $SearchingFor, $canonical) -ForegroundColor DarkGray
+            $lastProgress = $now
+        }
+        if ($MaximumDepth -ge 0 -and $entry.Depth -ge $MaximumDepth) { continue }
+        try {
+            $children = @(Get-ChildItem -LiteralPath $canonical -Directory -Force -ErrorAction Stop)
+        }
+        catch {
+            $skippedFolderCount++
+            if ((Get-Date) - $lastSkipLog -gt [TimeSpan]::FromSeconds(2)) {
+                Write-Log "Skipping inaccessible dependency search folder '$canonical': $($_.Exception.Message)" Yellow
+                $lastSkipLog = Get-Date
+            }
+            continue
+        }
+        foreach ($child in $children) {
+            if (($child.Attributes -band [IO.FileAttributes]::ReparsePoint) -ne 0) { continue }
+            if ($FullDriveSearch -and $excludedNames -contains $child.Name) { continue }
+            if ((Get-NormalizedDirectoryPath $child.FullName).Equals(
+                (Get-NormalizedDirectoryPath ([string]$script:Config.DependencyCacheDirectory)),
+                [StringComparison]::OrdinalIgnoreCase
+            )) { continue }
+            if ($FullDriveSearch -and
+                ($canonical -match '^[A-Za-z]:\\ProgramData$') -and
+                $child.Name -in @('Microsoft', 'Package Cache')) { continue }
+            $stack.Push([pscustomobject]@{ Path = $child.FullName; Depth = ($entry.Depth + 1) })
+        }
+        Write-Output $canonical
+    }
+    if ($skippedFolderCount -gt 0) {
+        Write-Log "Dependency search skipped $skippedFolderCount inaccessible folder(s)." Yellow
+    }
+}
+
+function Get-QuickSearchRoots {
+    $roots = New-Object 'System.Collections.Generic.List[string]'
+    foreach ($path in @($env:PATH -split ';')) {
+        if (-not [string]::IsNullOrWhiteSpace($path)) { $roots.Add($path.Trim().Trim('"')) }
+    }
+    foreach ($path in @(
+        $env:ProgramFiles,
+        ${env:ProgramFiles(x86)},
+        $env:LOCALAPPDATA,
+        $env:USERPROFILE,
+        $script:BatDirectory,
+        $script:SourceDir
+    )) {
+        if (-not [string]::IsNullOrWhiteSpace([string]$path)) { $roots.Add([string]$path) }
+    }
+    return @($roots | Select-Object -Unique)
+}
+
+function Get-CachedDependencyCandidate {
+    param([string]$Component, [version]$MinimumCMakeVersion, [string]$SkiaTag, [string]$SkiaDigest)
+
+    $componentRoot = Get-DependencyComponentCacheRoot $Component
+    if (-not (Test-Path -LiteralPath $componentRoot -PathType Container)) { return $null }
+    foreach ($directory in (Get-ChildItem -LiteralPath $componentRoot -Directory -Force -ErrorAction SilentlyContinue)) {
+        if (($directory.Attributes -band [IO.FileAttributes]::ReparsePoint) -ne 0) { continue }
+        if (Test-DependencyCacheRollbackOnly $directory.FullName) { continue }
+        if (-not (Test-VerifiedCacheDirectory $directory.FullName $Component $null)) { continue }
+        $candidate = $null
+        switch ($Component) {
+            'CMake' {
+                $exes = @(Get-ChildItem -LiteralPath $directory.FullName -Filter 'cmake.exe' -File -Recurse -ErrorAction SilentlyContinue)
+                foreach ($exe in $exes) {
+                    $candidate = Test-CMakeCandidate $exe.FullName $MinimumCMakeVersion
+                    if ($candidate) { break }
+                }
+            }
+            'Ninja' {
+                $exes = @(Get-ChildItem -LiteralPath $directory.FullName -Filter 'ninja.exe' -File -Recurse -ErrorAction SilentlyContinue)
+                foreach ($exe in $exes) {
+                    $candidate = Test-NinjaCandidate $exe.FullName
+                    if ($candidate) { break }
+                }
+            }
+            'Skia' {
+                $candidate = Test-SkiaCandidate $directory.FullName $SkiaTag $SkiaDigest
+                if ($candidate -and -not $candidate.RequiresConfirmation) { }
+                else { $candidate = $null }
+            }
+        }
+        if ($candidate) {
+            $candidate.Cache = $true
+            if (-not $candidate.ArchiveVerified) { $candidate.TrustLevel = 'AIU Cache Integrity-Checked' }
+            return $candidate
+        }
+    }
+    return $null
+}
+
+function Get-SavedDependencyCandidate {
+    param([string]$Component, [version]$MinimumCMakeVersion, [string]$SkiaTag, [string]$SkiaDigest)
+
+    if (-not $script:Config.DependencyDiscoveries.Contains($Component)) { return $null }
+    $record = $script:Config.DependencyDiscoveries[$Component]
+    if (-not ($record -is [System.Collections.IDictionary]) -or -not $record.Path) { return $null }
+    $candidate = switch ($Component) {
+        'CMake' { Test-CMakeCandidate ([string]$record.Path) $MinimumCMakeVersion }
+        'Ninja' { Test-NinjaCandidate ([string]$record.Path) }
+        'Skia' { Test-SkiaCandidate ([string]$record.Path) $SkiaTag $SkiaDigest }
+    }
+    if ($candidate) {
+        $componentCacheRoot = Get-DependencyComponentCacheRoot $Component
+        if (Test-DirectoryIsDescendant $candidate.Path $componentCacheRoot) {
+            $relative = $candidate.Path.Substring((Get-NormalizedDirectoryPath $componentCacheRoot).Length).TrimStart('\', '/')
+            $cacheVersionDirectory = Join-Path $componentCacheRoot ($relative.Split([char[]]@('\', '/'))[0])
+            if ((Test-DependencyCacheRollbackOnly $cacheVersionDirectory) -or
+                -not (Test-VerifiedCacheDirectory $cacheVersionDirectory $Component $null)) {
+                Write-Log "Saved $Component path points inside an invalid AIU cache and was not reused." Yellow
+                return $null
+            }
+            $candidate.Cache = $true
+            $candidate.TrustLevel = if ($candidate.ArchiveVerified) { 'Cryptographically Verified' } else { 'AIU Cache Integrity-Checked' }
+        }
+        $candidate.SourcePath = [string]$record.SourcePath
+        return $candidate
+    }
+    Write-Log "Saved $Component discovery path is missing or no longer compatible; searching again." Yellow
+    return $null
+}
+
+function Get-DependencyComponentCacheRoot {
+    param([string]$Component)
+
+    $cacheRoot = [string]$script:Config.DependencyCacheDirectory
+    switch ($Component) {
+        'CMake' { return (Join-Path $cacheRoot 'tools\cmake') }
+        'Ninja' { return (Join-Path $cacheRoot 'tools\ninja') }
+        'Skia' { return (Join-Path $cacheRoot 'skia') }
+    }
+    Stop-WithError "Unknown dependency component: $Component"
+}
+
+function Get-NewDependencyCacheDirectory {
+    param([string]$BasePath)
+
+    while ($true) {
+        $candidatePath = "$BasePath-$([Guid]::NewGuid().ToString('N'))"
+        try {
+            New-Item -ItemType Directory -Path $candidatePath -ErrorAction Stop | Out-Null
+            return $candidatePath
+        }
+        catch {
+            if ($_.CategoryInfo.Category -ne 'ResourceExists') { throw }
+        }
+    }
+}
+
+function Test-DependencyCacheRollbackOnly {
+    param([string]$Directory)
+
+    $markerPath = Join-Path $Directory '.aiu-cache.json'
+    if (-not (Test-Path -LiteralPath $markerPath -PathType Leaf)) { return $false }
+    try {
+        $marker = Get-Content -LiteralPath $markerPath -Raw -Encoding UTF8 | ConvertFrom-Json
+        return [bool]$marker.RollbackOnly
+    }
+    catch { return $false }
+}
+
+function Find-DependencyCandidates {
+    param(
+        [string[]]$Components,
+        [string[]]$Directories,
+        [version]$MinimumCMakeVersion,
+        [string]$SkiaTag,
+        [string]$SkiaDigest,
+        [switch]$FullDriveSearch
+    )
+
+    $found = @{}
+    foreach ($directory in $Directories) {
+        if (Test-DirectoryIsDescendant $directory ([string]$script:Config.DependencyCacheDirectory) -or
+            (Get-NormalizedDirectoryPath $directory).Equals(
+                (Get-NormalizedDirectoryPath ([string]$script:Config.DependencyCacheDirectory)),
+                [StringComparison]::OrdinalIgnoreCase
+            )) { continue }
+        foreach ($component in $Components) {
+            $candidate = $null
+            switch ($component) {
+                'CMake' {
+                    $exe = Join-Path $directory 'cmake.exe'
+                    if (Test-Path -LiteralPath $exe -PathType Leaf) { $candidate = Test-CMakeCandidate $exe $MinimumCMakeVersion }
+                }
+                'Ninja' {
+                    $exe = Join-Path $directory 'ninja.exe'
+                    if (Test-Path -LiteralPath $exe -PathType Leaf) { $candidate = Test-NinjaCandidate $exe }
+                }
+                'Skia' {
+                    $candidate = Test-SkiaCandidate $directory $SkiaTag $SkiaDigest
+                }
+            }
+            if ($candidate) {
+                $candidate | Add-Member -NotePropertyName DriveRank -NotePropertyValue (Get-DependencyDriveRank $candidate.Path) -Force
+                if (-not $found.ContainsKey($component) -or
+                    (Test-DependencyCandidatePreferred $candidate $found[$component])) {
+                    $found[$component] = $candidate
+                    Write-Log "Found $component $($candidate.Version) at '$($candidate.Path)' ($($candidate.TrustLevel))." Cyan
+                }
+            }
+        }
+    }
+    return $found
+}
+
+function Get-DependencyDriveRank {
+    param([string]$Path)
+
+    try {
+        $root = [IO.Path]::GetPathRoot([IO.Path]::GetFullPath($Path))
+        foreach ($drive in [System.IO.DriveInfo]::GetDrives()) {
+            if ($drive.RootDirectory.FullName.Equals($root, [StringComparison]::OrdinalIgnoreCase)) {
+                if ($drive.DriveType -eq [IO.DriveType]::Fixed) { return 0 }
+                if ($drive.DriveType -eq [IO.DriveType]::Removable) { return 1 }
+                return 2
+            }
+        }
+    }
+    catch { }
+    return 3
+}
+
+function Test-DependencyCandidatePreferred {
+    param($Candidate, $Current)
+
+    if (-not $Current) { return $true }
+    if ($Candidate.RequiresConfirmation -and -not $Current.RequiresConfirmation) { return $false }
+    if (-not $Candidate.RequiresConfirmation -and $Current.RequiresConfirmation) { return $true }
+    if ($Candidate.DriveRank -lt $Current.DriveRank) { return $true }
+    if ($Candidate.DriveRank -gt $Current.DriveRank) { return $false }
+    if ($Candidate.Component -eq 'Skia') {
+        return ($Candidate.ArchiveVerified -and -not $Current.ArchiveVerified)
+    }
+    try { return ([version]$Candidate.Version -gt [version]$Current.Version) }
+    catch { return $false }
+}
+
+function Confirm-SkiaCandidate {
+    param($Candidate)
+
+    if (-not $Candidate.RequiresConfirmation) { return $true }
+    Write-Log "Skia candidate '$($Candidate.Path)' does not have both the expected '$($Candidate.ExpectedTag)' tag and a verified official archive SHA-256. Exact compatibility cannot be confirmed." Yellow
+    return (Confirm-Action 'Use this external Skia folder anyway? AIU will not modify or copy it.' $false)
+}
+
+function Save-DependencyDiscovery {
+    param($Candidate)
+
+    $sourcePath = if ($Candidate.SourcePath) { [string]$Candidate.SourcePath } else { [string]$Candidate.Path }
+    $script:Config.DependencyDiscoveries[$Candidate.Component] = @{
+        Component = [string]$Candidate.Component
+        Version = [string]$Candidate.Version
+        SourcePath = $sourcePath
+        Path = [string]$Candidate.Path
+        TrustLevel = [string]$Candidate.TrustLevel
+        VerifiedAtUtc = (Get-Date).ToUniversalTime().ToString('o')
+    }
+}
+
+function Get-DependencyOwnedCacheDirectory {
+    param($Candidate)
+
+    $componentRoot = Get-NormalizedDirectoryPath (Get-DependencyComponentCacheRoot $Candidate.Component)
+    $candidatePath = Get-NormalizedDirectoryPath $Candidate.Path
+    if (-not (Test-DirectoryIsDescendant $candidatePath $componentRoot)) { return $null }
+    $relative = $candidatePath.Substring($componentRoot.Length).TrimStart('\', '/')
+    $cacheDirectory = Join-Path $componentRoot ($relative.Split([char[]]@('\', '/'))[0])
+    if (-not (Test-VerifiedCacheDirectory $cacheDirectory $Candidate.Component $null)) { return $null }
+    return $cacheDirectory
+}
+
+function Set-DependencyCacheRollbackOnly {
+    param([string]$Directory, [string]$Component, [bool]$RollbackOnly = $true)
+
+    if (-not (Test-VerifiedCacheDirectory $Directory $Component $null)) {
+        Stop-WithError "Refusing to preserve an unverified $Component cache as a rollback copy: $Directory"
+    }
+    $markerPath = Join-Path $Directory '.aiu-cache.json'
+    $marker = Get-Content -LiteralPath $markerPath -Raw -Encoding UTF8 | ConvertFrom-Json
+    if ($marker.ManagedBy -ne 'AsepriteMasterUpdater' -or $marker.Component -ne $Component) {
+        Stop-WithError "Refusing to relabel an unowned dependency cache: $Directory"
+    }
+    if ($marker.PSObject.Properties.Name -contains 'RollbackOnly') {
+        $marker.PSObject.Properties['RollbackOnly'].Value = $RollbackOnly
+    }
+    else {
+        $marker | Add-Member -NotePropertyName RollbackOnly -NotePropertyValue $RollbackOnly
+    }
+    Write-AtomicTextFile $markerPath ($marker | ConvertTo-Json -Depth 8)
+}
+
+function Move-UpdatedDependencyIntoPlace {
+    param($CurrentCandidate, $UpdatedCandidate)
+
+    $component = [string]$CurrentCandidate.Component
+    $componentRoot = Get-DependencyComponentCacheRoot $component
+    $oldDirectory = Get-DependencyOwnedCacheDirectory $CurrentCandidate
+    $newDirectory = Get-DependencyOwnedCacheDirectory $UpdatedCandidate
+    if (-not $oldDirectory -or -not $newDirectory) {
+        Stop-WithError "In-place update of $component requires valid AIU ownership records for both current and updated versions."
+    }
+    if ((Get-NormalizedDirectoryPath $oldDirectory).Equals(
+        (Get-NormalizedDirectoryPath $newDirectory), [StringComparison]::OrdinalIgnoreCase
+    )) { return $UpdatedCandidate }
+    Assert-NoReparsePointsInTree $oldDirectory
+    Assert-NoReparsePointsInTree $newDirectory
+
+    $rollbackDirectory = Join-Path $componentRoot ('.aiu-rollback-{0}-{1}' -f
+        $component.ToLowerInvariant(), [Guid]::NewGuid().ToString('N'))
+    Move-Item -LiteralPath $oldDirectory -Destination $rollbackDirectory
+    try {
+        Set-DependencyCacheRollbackOnly $rollbackDirectory $component
+        Move-Item -LiteralPath $newDirectory -Destination $oldDirectory
+        if (-not (Test-VerifiedCacheDirectory $oldDirectory $component $null)) {
+            Stop-WithError "The in-place $component update failed post-move cache verification."
+        }
+    }
+    catch {
+        try {
+            if (Test-Path -LiteralPath $oldDirectory -PathType Container) {
+                $failedDirectory = Join-Path $componentRoot ('.aiu-failed-{0}-{1}' -f
+                    $component.ToLowerInvariant(), [Guid]::NewGuid().ToString('N'))
+                Move-Item -LiteralPath $oldDirectory -Destination $failedDirectory
+            }
+            if ((Test-Path -LiteralPath $rollbackDirectory -PathType Container) -and
+                -not (Test-Path -LiteralPath $oldDirectory)) {
+                Move-Item -LiteralPath $rollbackDirectory -Destination $oldDirectory
+                Set-DependencyCacheRollbackOnly $oldDirectory $component $false
+            }
+        }
+        catch {
+            Write-Log "Could not fully restore the previous $component cache after an in-place update failure: $($_.Exception.Message)" Red
+        }
+        throw
+    }
+
+    if ($component -eq 'Skia') {
+        $UpdatedCandidate.Path = $oldDirectory
+        $UpdatedCandidate.Root = $oldDirectory
+    }
+    else {
+        $relativePath = $UpdatedCandidate.Path.Substring((Get-NormalizedDirectoryPath $newDirectory).Length).TrimStart('\', '/')
+        $UpdatedCandidate.Path = Join-Path $oldDirectory $relativePath
+        $UpdatedCandidate.Root = if ($component -eq 'CMake') {
+            Split-Path -Parent (Split-Path -Parent $UpdatedCandidate.Path)
+        }
+        else { Split-Path -Parent $UpdatedCandidate.Path }
+    }
+    $UpdatedCandidate.Cache = $true
+    return $UpdatedCandidate
+}
+
+function Install-LatestDependency {
+    param(
+        [string]$Component,
+        [string]$GitBashPath,
+        [version]$MinimumCMakeVersion,
+        [string]$SkiaTag,
+        [string]$SkiaDigest
+    )
+
+    switch ($Component) {
+        'CMake' {
+            $path = Ensure-CMake -Latest
+            $candidate = Test-CMakeCandidate $path $MinimumCMakeVersion
+        }
+        'Ninja' {
+            $path = Ensure-Ninja -Latest
+            $candidate = Test-NinjaCandidate $path
+        }
+        'Skia' {
+            $skia = Ensure-Skia $GitBashPath
+            $candidate = Test-SkiaCandidate $skia.Root $SkiaTag $SkiaDigest
+        }
+    }
+    if (-not $candidate -or -not $candidate.Compatible) {
+        Stop-WithError "Updated $Component did not pass Aseprite's required compatibility checks."
+    }
+    if ($Component -ne 'Ninja' -and $Component -ne 'CMake' -and
+        -not $candidate.ArchiveVerified) {
+        Stop-WithError "Updated $Component did not pass trusted release SHA-256 verification."
+    }
+    if ($Component -eq 'Ninja' -or $Component -eq 'CMake') {
+        $candidate.TrustLevel = 'Cryptographically Verified'
+    }
+    elseif ($candidate.ArchiveVerified) {
+        $candidate.TrustLevel = 'Cryptographically Verified'
+    }
+    $candidate.RequiresConfirmation = $false
+    $candidate.Cache = $true
+    return $candidate
+}
+
+function Update-OutdatedDependencies {
+    param(
+        [hashtable]$Resolved,
+        [string]$GitBashPath,
+        [version]$MinimumCMakeVersion,
+        [string]$SkiaTag,
+        [string]$SkiaDigest
+    )
+
+    $latestVersions = @{}
+    try {
+        $latestCMake = Get-LatestCMake
+        $latestCMakeText = ([string]$latestCMake.Release.tag_name).TrimStart('v')
+        $latestVersions.CMake = [version]$latestCMakeText
+    }
+    catch {
+        Write-Log "Could not determine the latest CMake release; keeping the compatible selected version unless its minimum version check fails. $($_.Exception.Message)" Yellow
+    }
+    try {
+        $latestNinja = Get-LatestNinja
+        $latestNinjaText = ([string]$latestNinja.Release.tag_name).TrimStart('v')
+        $latestVersions.Ninja = [version]$latestNinjaText
+    }
+    catch {
+        Write-Log "Could not determine the latest Ninja release; keeping the selected version. $($_.Exception.Message)" Yellow
+    }
+
+    $outdated = New-Object 'System.Collections.Generic.List[string]'
+    $incompatible = New-Object 'System.Collections.Generic.List[string]'
+    foreach ($component in @('CMake', 'Ninja', 'Skia')) {
+        $candidate = $Resolved[$component]
+        $isOutdated = $false
+        if (-not $candidate.Compatible) {
+            $isOutdated = $true
+            $incompatible.Add($component)
+        }
+        if ($component -eq 'CMake' -and $latestVersions.ContainsKey('CMake')) {
+            if ([version]$candidate.Version -lt $latestVersions.CMake) { $isOutdated = $true }
+        }
+        elseif ($component -eq 'Ninja' -and $latestVersions.ContainsKey('Ninja')) {
+            if ([version]$candidate.Version -lt $latestVersions.Ninja) { $isOutdated = $true }
+        }
+        elseif ($component -eq 'Skia' -and [string]$candidate.Version -ne $SkiaTag) {
+            $isOutdated = $true
+            if ($incompatible -notcontains $component) { $incompatible.Add($component) }
+        }
+        if ($isOutdated) { $outdated.Add($component) }
+    }
+
+    if ($outdated.Count -eq 0) {
+        Write-Log 'Selected CMake, Ninja, and Skia dependencies are current for this source and compatible with the required checks.' Green
+        return $Resolved
+    }
+
+    $outdatedList = $outdated -join ', '
+    $selection = ''
+    while ($true) {
+        Write-Host ''
+        Write-Host "Your dependencies for Aseprite ($outdatedList) are not up-to-date! Would you like AIU to update them?" -ForegroundColor Yellow
+        Write-Host '[1] Yes, update in place'
+        Write-Host '[2] Update in an AIU-managed directory (keeping the old version intact) [DEFAULT]'
+        Write-Host '[3] Do not update'
+        Write-Host 'Note: Option [1] may affect other applications using an AIU-managed dependency. Externally managed dependencies are never modified in place.'
+        $selection = (Read-Host 'Choose 1, 2, or 3').Trim()
+        if ([string]::IsNullOrWhiteSpace($selection)) { $selection = '2' }
+        if ($selection -in @('1', '2')) { break }
+        if ($selection -eq '3') {
+            if ($incompatible.Count -eq 0) {
+                Write-Log "Keeping existing compatible dependencies; no dependency files were changed. Outdated: $outdatedList." Yellow
+                return $Resolved
+            }
+            $incompatibleList = $incompatible -join ', '
+            Write-Log "Cannot build Aseprite with incompatible dependencies: $incompatibleList." Red
+            if (-not (Confirm-Action 'Return to the dependency update choices? Choose No to exit.' $true)) {
+                Stop-WithError "Build cancelled because these dependencies must be updated: $incompatibleList."
+            }
+            continue
+        }
+        Write-Log 'Choose 1, 2, or 3. Press Enter to use the default option 2.' Yellow
+    }
+
+    if ($selection -eq '1') {
+        $externallyManaged = @($outdated | Where-Object { -not (Get-DependencyOwnedCacheDirectory $Resolved[$_]) })
+        if ($externallyManaged.Count -gt 0) {
+            Write-Log "In-place update is refused for externally managed dependencies: $($externallyManaged -join ', '). They will be updated only in the AIU-managed directory; external files will remain unchanged." Yellow
+        }
+    }
+
+    foreach ($component in $outdated) {
+        $current = $Resolved[$component]
+        $mayUpdateInPlace = ($selection -eq '1' -and
+            (Get-DependencyOwnedCacheDirectory $current))
+        if ($selection -eq '1' -and -not $mayUpdateInPlace) {
+            Write-Log "$component has no valid AIU ownership record; preserving it and using a separate AIU-managed update." Yellow
+        }
+        $updated = Install-LatestDependency $component $GitBashPath $MinimumCMakeVersion $SkiaTag $SkiaDigest
+        if ($mayUpdateInPlace) {
+            $updated = Move-UpdatedDependencyIntoPlace $current $updated
+            Write-Log "$component was updated in its AIU-managed location; its previous verified version remains available for rollback." Green
+        }
+        else {
+            Write-Log "$component was updated in the AIU-managed directory. The previous installation was left untouched." Green
+        }
+        $Resolved[$component] = $updated
+    }
+    return $Resolved
+}
+
+function Resolve-Dependencies {
+    param([string]$GitBashPath)
+
+    $minimumCMakeVersion = Get-CMakeMinimumVersion
+    $skiaInfo = Get-SkiaInfo $GitBashPath
+    $skiaDigest = $null
+    try { $skiaDigest = Get-SkiaArchiveDigest $skiaInfo.Url }
+    catch { Write-Log "Could not retrieve trusted Skia release hash metadata; external Skia candidates will require confirmation. $($_.Exception.Message)" Yellow }
+    $components = @('CMake', 'Ninja', 'Skia')
+    $resolved = @{}
+    foreach ($component in $components) {
+        $candidate = Get-SavedDependencyCandidate $component $minimumCMakeVersion $skiaInfo.Tag $skiaDigest
+        if ($candidate -and (Confirm-SkiaCandidate $candidate)) {
+            $resolved[$component] = $candidate
+            Write-Log "Revalidated saved $component path '$($candidate.Path)'." Green
+            continue
+        }
+        $candidate = Get-CachedDependencyCandidate $component $minimumCMakeVersion $skiaInfo.Tag $skiaDigest
+        if ($candidate) {
+            $resolved[$component] = $candidate
+            Write-Log "Reused verified AIU cache for $component at '$($candidate.Path)'." Green
+        }
+    }
+
+    while ($true) {
+        $missing = @($components | Where-Object { -not $resolved.ContainsKey($_) })
+        if ($missing.Count -gt 0) {
+            $quickResults = Find-DependencyCandidates $missing (Get-DependencySearchDirectories (Get-QuickSearchRoots) -MaximumDepth 4 -SearchingFor ($missing -join ', ')) $minimumCMakeVersion $skiaInfo.Tag $skiaDigest
+            foreach ($component in $missing) {
+                if ($quickResults.ContainsKey($component) -and
+                    (Confirm-SkiaCandidate $quickResults[$component])) {
+                    $resolved[$component] = $quickResults[$component]
+                }
+            }
+        }
+        $missing = @($components | Where-Object { -not $resolved.ContainsKey($_) })
+        if ($missing.Count -eq 0) { break }
+
+        $missingList = $missing -join ', '
+        Write-Host ("AIU was unable to find the required dependencies ({0}) during its quick-search. Would you like to" -f $missingList) -ForegroundColor Yellow
+        Write-Host '[1] search all drives'
+        Write-Host ("[2] download dependencies ({0})" -f $missingList)
+        Write-Host '[3] try quick-search again'
+        Write-Host '[4] paste file path for AIU to use'
+        switch ((Read-Host 'Choose an option').Trim()) {
+            '1' {
+                $driveRoots = @()
+                foreach ($drive in [System.IO.DriveInfo]::GetDrives()) {
+                    try {
+                        if ($drive.DriveType -in @([IO.DriveType]::Fixed, [IO.DriveType]::Removable) -and $drive.IsReady) {
+                            $driveRoots += $drive.RootDirectory.FullName
+                        }
+                    }
+                    catch { Write-Log "Skipping unavailable drive '$($drive.Name)': $($_.Exception.Message)" Yellow }
+                }
+                foreach ($component in $missing) {
+                    Write-Log "Full-drive search is looking for missing dependency: $component" Cyan
+                }
+                $driveResults = Find-DependencyCandidates $missing `
+                    (Get-DependencySearchDirectories $driveRoots -FullDriveSearch -SearchingFor ($missing -join ', ')) `
+                    $minimumCMakeVersion $skiaInfo.Tag $skiaDigest -FullDriveSearch
+                foreach ($component in $missing) {
+                    if ($driveResults.ContainsKey($component)) {
+                        $candidate = $driveResults[$component]
+                        if (Confirm-SkiaCandidate $candidate) { $resolved[$component] = $candidate }
+                    }
+                }
+            }
+            '2' {
+                Write-Log "Downloading only the missing dependencies ($missingList). This may create a duplicate if a compatible copy exists elsewhere on disk." Yellow
+                foreach ($component in $missing) {
+                    switch ($component) {
+                        'CMake' {
+                            $path = Ensure-CMake
+                            $candidate = Test-CMakeCandidate $path $minimumCMakeVersion
+                        }
+                        'Ninja' {
+                            $path = Ensure-Ninja
+                            $candidate = Test-NinjaCandidate $path
+                        }
+                        'Skia' {
+                            $skia = Ensure-Skia $GitBashPath
+                            $candidate = Test-SkiaCandidate $skia.Root $skiaInfo.Tag $skiaDigest
+                        }
+                    }
+                    if (-not $candidate) { Stop-WithError "Downloaded $component did not pass dependency validation." }
+                    $candidate.TrustLevel = 'Cryptographically Verified'
+                    $candidate.RequiresConfirmation = $false
+                    $candidate.Cache = $true
+                    $resolved[$component] = $candidate
+                }
+            }
+            '3' { continue }
+            '4' {
+                foreach ($component in $missing) {
+                    while (-not $resolved.ContainsKey($component)) {
+                        $path = (Read-Host "Paste the $component executable path or dependency root folder (blank to return to choices)").Trim().Trim('"')
+                        if ([string]::IsNullOrWhiteSpace($path)) { break }
+                        $candidate = switch ($component) {
+                            'CMake' { Test-CMakeCandidate $path $minimumCMakeVersion }
+                            'Ninja' { Test-NinjaCandidate $path }
+                            'Skia' { Test-SkiaCandidate $path $skiaInfo.Tag $skiaDigest }
+                        }
+                        if (-not $candidate) {
+                            $requirements = switch ($component) {
+                                'CMake' { "cmake.exe must report at least $minimumCMakeVersion and its installation must contain share\cmake-* modules." }
+                                'Ninja' { 'ninja.exe must run successfully and return a valid version string.' }
+                                'Skia' { "the root must contain include\core\SkCanvas.h and out\Release-x64\skia.lib, and exact tag compatibility must be confirmed." }
+                            }
+                            Write-Log "Rejected $component path '$path': $requirements The path may also be inaccessible." Yellow
+                            continue
+                        }
+                        if (-not (Confirm-SkiaCandidate $candidate)) { continue }
+                        $candidate.SourcePath = $path
+                        $resolved[$component] = $candidate
+                    }
+                }
+            }
+            default { Write-Log 'Choose 1, 2, 3, or 4.' Yellow }
+        }
+        if ($missing.Count -gt 0 -and $resolved.Count -eq $components.Count) { break }
+    }
+
+    $resolved = Update-OutdatedDependencies $resolved $GitBashPath $minimumCMakeVersion $skiaInfo.Tag $skiaDigest
+    foreach ($component in $components) {
+        Save-DependencyDiscovery $resolved[$component]
+    }
+    Save-Config
+    return [pscustomobject]@{
+        CMake = $resolved['CMake'].Path
+        Ninja = $resolved['Ninja'].Path
+        Skia = [pscustomobject]@{
+            Root = $resolved['Skia'].Root
+            LibraryDir = Join-Path $resolved['Skia'].Root 'out\Release-x64'
+            Tag = $skiaInfo.Tag
+        }
+    }
+}
+
 function Get-LatestCMake {
+    if ($script:LatestCMakeReleaseInfo) { return $script:LatestCMakeReleaseInfo }
     # Fetch the latest release once and reuse that response for both the tag
     # and asset lookup (avoids unnecessary unauthenticated API requests).
     $latestCMake = Get-GitHubApi 'https://api.github.com/repos/Kitware/CMake/releases/latest'
@@ -795,34 +1662,40 @@ function Get-LatestCMake {
         Where-Object { $_.name -match '^cmake-.+-windows-x86_64\.zip$' } |
         Select-Object -First 1
     if (-not $asset) { Stop-WithError "No Windows x64 ZIP asset was found in the latest CMake release ($($latestCMake.tag_name))." }
-    return [pscustomobject]@{ Release = $latestCMake; Asset = $asset }
+    $script:LatestCMakeReleaseInfo = [pscustomobject]@{ Release = $latestCMake; Asset = $asset }
+    return $script:LatestCMakeReleaseInfo
+}
+
+function Get-LatestNinja {
+    if ($script:LatestNinjaReleaseInfo) { return $script:LatestNinjaReleaseInfo }
+    $release = Get-GitHubApi 'https://api.github.com/repos/ninja-build/ninja/releases/latest'
+    $asset = $release.assets | Where-Object { $_.name -eq 'ninja-win.zip' } | Select-Object -First 1
+    if (-not $asset) { Stop-WithError "The latest Ninja release ($($release.tag_name)) did not contain ninja-win.zip." }
+    $script:LatestNinjaReleaseInfo = [pscustomobject]@{ Release = $release; Asset = $asset }
+    return $script:LatestNinjaReleaseInfo
 }
 
 function Ensure-CMake {
-    $minimumVersion = [version]'0.0'
-    $cmakeLists = Join-Path $script:SourceDir 'CMakeLists.txt'
-    if (Test-Path -LiteralPath $cmakeLists -PathType Leaf) {
-        $sourceText = Get-Content -LiteralPath $cmakeLists -Raw
-        if ($sourceText -match 'cmake_minimum_required\s*\(\s*VERSION\s+([0-9]+(?:\.[0-9]+){1,2})') {
-            $minimumVersion = [version]$Matches[1]
-        }
-    }
+    param([switch]$Latest)
+
+    $minimumVersion = Get-CMakeMinimumVersion
     $cached = @()
     $toolRoot = Join-Path $script:Config.DependencyCacheDirectory 'tools\cmake'
     if (Test-Path -LiteralPath $toolRoot -PathType Container) {
         foreach ($candidate in (Get-ChildItem -LiteralPath $toolRoot -Filter 'cmake.exe' -File -Recurse -ErrorAction SilentlyContinue)) {
             $relativeCandidate = $candidate.FullName.Substring((Get-NormalizedDirectoryPath $toolRoot).Length).TrimStart('\', '/')
             $versionDirectory = Join-Path $toolRoot ($relativeCandidate.Split([char[]]@('\', '/'))[0])
+            if (Test-DependencyCacheRollbackOnly $versionDirectory) { continue }
             if (-not (Test-VerifiedCacheDirectory $versionDirectory 'CMake' $null) -or
                 -not (Test-CacheFileOwnership $versionDirectory 'CMake' $candidate.FullName)) { continue }
-            $versionOutput = & $candidate.FullName --version 2>$null
-            if ($LASTEXITCODE -eq 0 -and $versionOutput -match 'cmake version ([0-9]+(?:\.[0-9]+){1,2})') {
-                $cached += [pscustomobject]@{ Version = [version]$Matches[1]; Path = $candidate.FullName }
+            $validated = Test-CMakeCandidate $candidate.FullName $minimumVersion
+            if ($validated) {
+                $cached += [pscustomobject]@{ Version = [version]$validated.Version; Path = $validated.Path }
             }
         }
     }
     $usable = $cached | Where-Object { $_.Version -ge $minimumVersion } | Sort-Object Version -Descending | Select-Object -First 1
-    if ($usable) {
+    if ($usable -and -not $Latest) {
         Write-Log "Using cached CMake $($usable.Version)." Green
         return $usable.Path
     }
@@ -836,12 +1709,9 @@ function Ensure-CMake {
     $destination = Join-Path $script:Config.DependencyCacheDirectory "tools\cmake\$safeVersion"
     $destinationExisted = Test-Path -LiteralPath $destination -PathType Container
     if ($destinationExisted -and -not (Test-VerifiedCacheDirectory $destination 'CMake' $version)) {
-        $hasContents = @(Get-ChildItem -LiteralPath $destination -Force | Select-Object -First 1).Count -gt 0
-        if ($hasContents) {
-            Write-Log "Existing CMake cache is incomplete or modified; preserving it and preparing a separate verified cache." Yellow
-            $destination = "$destination-$([Guid]::NewGuid().ToString('N').Substring(0, 8))"
-            $destinationExisted = $false
-        }
+        Write-Log "Existing CMake cache is incomplete, modified, or unowned; preserving it and preparing a separate verified cache." Yellow
+        $destination = Get-NewDependencyCacheDirectory $destination
+        $destinationExisted = $false
     }
     if (-not $destinationExisted) {
         New-Item -ItemType Directory -Path $destination -Force | Out-Null
@@ -868,8 +1738,12 @@ function Ensure-CMake {
     }
     if (-not $exe) { Stop-WithError 'CMake archive was extracted, but cmake.exe was not found.' }
     $versionOutput = & $exe.FullName --version 2>$null
-    if ($LASTEXITCODE -ne 0 -or $versionOutput -notmatch 'cmake version ([0-9]+(?:\.[0-9]+){1,2})' -or [version]$Matches[1] -lt $minimumVersion) {
-        Stop-WithError "The selected CMake executable does not meet the required version $minimumVersion."
+    if ($LASTEXITCODE -ne 0 -or $versionOutput -notmatch 'cmake version ([0-9]+(?:\.[0-9]+){1,2})') {
+        Stop-WithError 'The selected CMake executable did not return a valid version.'
+    }
+    $verifiedVersion = [version]$Matches[1]
+    if ($verifiedVersion -lt $minimumVersion -or $verifiedVersion -ne [version]$version) {
+        Stop-WithError "The selected CMake executable reports $verifiedVersion; expected the verified release version $version and minimum $minimumVersion."
     }
     Complete-CacheOwnershipMarker $destination 'CMake' $version
     Write-Log "Using CMake $version" Green
@@ -877,6 +1751,8 @@ function Ensure-CMake {
 }
 
 function Ensure-Ninja {
+    param([switch]$Latest)
+
     $toolRoot = Join-Path $script:Config.DependencyCacheDirectory 'tools\ninja'
     if (Test-Path -LiteralPath $toolRoot -PathType Container) {
         $cachedCandidates = Get-ChildItem -LiteralPath $toolRoot -Filter 'ninja.exe' -File -Recurse -ErrorAction SilentlyContinue |
@@ -885,6 +1761,7 @@ function Ensure-Ninja {
         foreach ($candidate in $cachedCandidates) {
             $relativeCandidate = $candidate.FullName.Substring((Get-NormalizedDirectoryPath $toolRoot).Length).TrimStart('\', '/')
             $versionDirectory = Join-Path $toolRoot ($relativeCandidate.Split([char[]]@('\', '/'))[0])
+            if (Test-DependencyCacheRollbackOnly $versionDirectory) { continue }
             if (-not (Test-VerifiedCacheDirectory $versionDirectory 'Ninja' $null) -or
                 -not (Test-CacheFileOwnership $versionDirectory 'Ninja' $candidate.FullName)) { continue }
             $versionOutput = & $candidate.FullName --version 2>$null
@@ -893,27 +1770,24 @@ function Ensure-Ninja {
                 break
             }
         }
-        if ($cached) {
+        if ($cached -and -not $Latest) {
             $cachedVersion = & $cached.FullName --version
             Write-Log "Using cached Ninja $cachedVersion." Green
             return $cached.FullName
         }
     }
 
-    $release = Get-GitHubApi 'https://api.github.com/repos/ninja-build/ninja/releases/latest'
-    $asset = $release.assets | Where-Object { $_.name -eq 'ninja-win.zip' } | Select-Object -First 1
-    if (-not $asset) { Stop-WithError "The latest Ninja release ($($release.tag_name)) did not contain ninja-win.zip." }
+    $releaseInfo = Get-LatestNinja
+    $release = $releaseInfo.Release
+    $asset = $releaseInfo.Asset
     $version = ([string]$release.tag_name).TrimStart('v')
     $safeVersion = $version -replace '[^0-9A-Za-z._-]', '_'
     $destination = Join-Path $script:Config.DependencyCacheDirectory "tools\ninja\$safeVersion"
     $destinationExisted = Test-Path -LiteralPath $destination -PathType Container
     if ($destinationExisted -and -not (Test-VerifiedCacheDirectory $destination 'Ninja' $version)) {
-        $hasContents = @(Get-ChildItem -LiteralPath $destination -Force | Select-Object -First 1).Count -gt 0
-        if ($hasContents) {
-            Write-Log "Existing Ninja cache is incomplete or modified; preserving it and preparing a separate verified cache." Yellow
-            $destination = "$destination-$([Guid]::NewGuid().ToString('N').Substring(0, 8))"
-            $destinationExisted = $false
-        }
+        Write-Log "Existing Ninja cache is incomplete, modified, or unowned; preserving it and preparing a separate verified cache." Yellow
+        $destination = Get-NewDependencyCacheDirectory $destination
+        $destinationExisted = $false
     }
     if (-not $destinationExisted) {
         New-Item -ItemType Directory -Path $destination -Force | Out-Null
@@ -941,6 +1815,9 @@ function Ensure-Ninja {
         }
     }
     if (-not $exe) { Stop-WithError 'Ninja archive was extracted, but ninja.exe was not found.' }
+    if (([version]$versionOutput) -ne [version]$version) {
+        Stop-WithError "The selected Ninja executable reports version $versionOutput; expected verified release version $version."
+    }
     Complete-CacheOwnershipMarker $destination 'Ninja' $version
     Write-Log "Using Ninja $version" Green
     return $exe.FullName
@@ -1132,7 +2009,7 @@ function Ensure-Skia {
         $hasContents = @(Get-ChildItem -LiteralPath $destination -Force | Select-Object -First 1).Count -gt 0
         if ($hasContents) {
             Write-Log "Existing Skia cache is incomplete or modified; preserving it and preparing a separate verified cache." Yellow
-            $destination = "$baseDestination-$([Guid]::NewGuid().ToString('N').Substring(0, 8))"
+            $destination = Get-NewDependencyCacheDirectory $baseDestination
             $destinationExisted = $false
         }
     }
@@ -1151,14 +2028,15 @@ function Ensure-Skia {
     if (Test-Path -LiteralPath $archive -PathType Leaf) {
         $archiveValid = ((Get-FileHash -LiteralPath $archive -Algorithm SHA256).Hash.ToLowerInvariant() -eq $expected)
     }
-    if ((Test-Path -LiteralPath $library -PathType Leaf) -and $archiveValid -and
-        (Test-CacheFileOwnership $destination 'Skia' $library)) {
+    $cachedSkia = Test-SkiaCandidate $destination $info.Tag $expected
+    if ($cachedSkia -and -not $cachedSkia.RequiresConfirmation -and $archiveValid -and
+        (Test-VerifiedCacheDirectory $destination 'Skia' $info.Tag)) {
         Write-Log "Using cached, verified Skia $($info.Tag)." Green
         return [pscustomobject]@{ Root = $destination; LibraryDir = $libraryDirectory; Tag = $info.Tag }
     }
     if ($destinationExisted) {
         Write-Log "Skia cache does not match the current verified package; preserving it and preparing a separate cache." Yellow
-        $destination = "$baseDestination-$([Guid]::NewGuid().ToString('N').Substring(0, 8))"
+        $destination = Get-NewDependencyCacheDirectory $baseDestination
         $libraryDirectory = Join-Path $destination 'out\Release-x64'
         $library = Join-Path $libraryDirectory 'skia.lib'
         $archive = Join-Path $destination $fileName
@@ -1923,6 +2801,10 @@ function Get-ManagedDependencyCaches {
                     continue
                 }
                 $marker = Get-Content -LiteralPath $markerPath -Raw -Encoding UTF8 | ConvertFrom-Json
+                if ($marker.RollbackOnly) {
+                    Write-Log "Retaining rollback dependency cache: $($directory.FullName)" Gray
+                    continue
+                }
                 if ($marker.ManagedBy -eq 'AsepriteMasterUpdater' -and $marker.Component -eq $root.Component -and $marker.Complete) {
                     if (-not (Test-VerifiedCacheDirectory $directory.FullName $root.Component ([string]$marker.Version))) {
                         Write-Log "Retaining dependency cache with an incomplete, modified, or unclassified inventory: $($directory.FullName)" Yellow
@@ -3390,13 +4272,6 @@ function Main {
     $visualStudio = Ensure-VisualStudio
     Import-VsEnvironment $visualStudio
 
-    Write-Stage '5/9' 'Prepare verified build tools'
-    $cmake = Ensure-CMake
-    $ninja = Ensure-Ninja
-    # CMake's Ninja generator resolves ninja.exe through PATH unless explicitly set.
-    $env:PATH = (Split-Path -Parent $ninja) + ';' + $env:PATH
-
-    Write-Stage '6/9' 'Prepare the matching Skia dependency'
     $gitDirectory = Split-Path -Parent (Split-Path -Parent $script:GitPath)
     $gitBashCandidates = @(
         (Join-Path $gitDirectory 'bin\bash.exe'),
@@ -3405,7 +4280,16 @@ function Main {
     )
     $gitBash = $gitBashCandidates | Where-Object { Test-Path -LiteralPath $_ -PathType Leaf } | Select-Object -First 1
     if (-not $gitBash) { Stop-WithError 'Git Bash (bash.exe) was not found in the Git for Windows installation.' }
-    $skia = Ensure-Skia $gitBash
+
+    Write-Stage '5/9' 'Discover and prepare required dependencies'
+    $dependencies = Resolve-Dependencies $gitBash
+    $cmake = $dependencies.CMake
+    $ninja = $dependencies.Ninja
+    # CMake's Ninja generator resolves ninja.exe through PATH unless explicitly set.
+    $env:PATH = (Split-Path -Parent $ninja) + ';' + $env:PATH
+
+    Write-Stage '6/9' 'Prepare the matching Skia dependency'
+    $skia = $dependencies.Skia
 
     Write-Stage '7/9' 'Configure and build Aseprite'
     $buildDirectory = Get-BuildCacheDirectory
